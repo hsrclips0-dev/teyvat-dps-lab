@@ -1,0 +1,2686 @@
+diff --git a/internal/artifacts/epochaladvent/epochaladvent.go b/internal/artifacts/epochaladvent/epochaladvent.go
+new file mode 100644
+index 0000000..f98923d
+--- /dev/null
++++ b/internal/artifacts/epochaladvent/epochaladvent.go
+@@ -0,0 +1,158 @@
++// Package epochaladvent implements the Epochal Advent artifact set.
++//
++// LOCAL / UNOFFICIAL: hand-written from the official set card supplied by the user; the set is
++// not in gcsim's game data yet.
++//
++// 2pc: ATK +18%.
++// 4pc: the wearer gains 1 Starspark when they use an Elemental Skill, Elemental Burst or perform
++// a Normal Attack (max 2). While holding >= 1 Starspark the wearer has Undying Radiance: CRIT
++// Rate of their Cryo DMG +20%, plus an additional +20% if that DMG is Stellar Glimmer reaction
++// DMG. The wearer loses 1 Starspark every 3s while on the field. Undying Radiance ends when the
++// Starsparks reach 0.
++//
++// Interpretation notes:
++//   - "Stellar Glimmer reaction DMG" = any Stellar-Conduct / Stellar Swirl DMG, direct or
++//     reaction. Stellar DMG is treated as counting as Cryo for this set, so Stellar DMG gets the
++//     full +40% even when the engine does not tag it Cryo (e.g. Electro direct Stellar-Conduct,
++//     Anemo Stellar Swirl reaction hits).
++//   - Starsparks are gained when the action is executed (not on hit).
++//   - Decay is modelled as a 3s ticker that only removes a Starspark while the wearer is the
++//     active character.
++package epochaladvent
++
++import (
++	"fmt"
++
++	"github.com/genshinsim/gcsim/pkg/core"
++	"github.com/genshinsim/gcsim/pkg/core/action"
++	"github.com/genshinsim/gcsim/pkg/core/attacks"
++	"github.com/genshinsim/gcsim/pkg/core/attributes"
++	"github.com/genshinsim/gcsim/pkg/core/event"
++	"github.com/genshinsim/gcsim/pkg/core/glog"
++	"github.com/genshinsim/gcsim/pkg/core/info"
++	"github.com/genshinsim/gcsim/pkg/core/keys"
++	"github.com/genshinsim/gcsim/pkg/core/player/character"
++	"github.com/genshinsim/gcsim/pkg/modifier"
++)
++
++func init() {
++	core.RegisterSetFunc(keys.EpochalAdvent, NewSet)
++}
++
++const (
++	maxStarsparks = 2
++	decayInterval = 3 * 60
++	cryoCR        = 0.20
++	stellarCR     = 0.20
++)
++
++type Set struct {
++	Index      int
++	Count      int
++	starsparks int
++}
++
++func (s *Set) SetIndex(idx int) { s.Index = idx }
++func (s *Set) GetCount() int    { return s.Count }
++func (s *Set) Init() error      { return nil }
++
++func isStellar(t attacks.AttackTag) bool {
++	switch t {
++	case attacks.AttackTagDirectStellarConduct,
++		attacks.AttackTagDirectStellarSwirl,
++		attacks.AttackTagReactionStellarSwirl:
++		return true
++	}
++	return false
++}
++
++func NewSet(c *core.Core, char *character.CharWrapper, count int, param map[string]int) (info.Set, error) {
++	s := Set{Count: count}
++
++	if count >= 2 {
++		m := make([]float64, attributes.EndStatType)
++		m[attributes.ATKP] = 0.18
++		char.AddStatMod(character.StatMod{
++			Base:         modifier.NewBase("epochaladvent-2pc", -1),
++			AffectedStat: attributes.ATKP,
++			Amount: func() []float64 {
++				return m
++			},
++		})
++	}
++
++	if count < 4 {
++		return &s, nil
++	}
++
++	key := fmt.Sprintf("epochaladvent-4pc-%v", char.Base.Key.String())
++
++	c.Events.Subscribe(event.OnActionExec, func(args ...any) {
++		idx := args[0].(int)
++		if idx != char.Index() {
++			return
++		}
++		switch args[1].(action.Action) {
++		case action.ActionAttack, action.ActionSkill, action.ActionBurst:
++		default:
++			return
++		}
++		if s.starsparks < maxStarsparks {
++			s.starsparks++
++			c.Log.NewEvent("epochal advent: starspark gained", glog.LogArtifactEvent, char.Index()).
++				Write("starsparks", s.starsparks)
++		}
++	}, key)
++
++	// decay: -1 Starspark every 3s while on field
++	var decay func()
++	decay = func() {
++		if c.Player.Active() == char.Index() && s.starsparks > 0 {
++			s.starsparks--
++			c.Log.NewEvent("epochal advent: starspark lost", glog.LogArtifactEvent, char.Index()).
++				Write("starsparks", s.starsparks)
++		}
++		c.Tasks.Add(decay, decayInterval)
++	}
++	c.Tasks.Add(decay, decayInterval)
++
++	crFor := func(ai *info.AttackInfo) float64 {
++		if s.starsparks <= 0 {
++			return 0
++		}
++		if isStellar(ai.AttackTag) {
++			return cryoCR + stellarCR
++		}
++		if ai.Element == attributes.Cryo {
++			return cryoCR
++		}
++		return 0
++	}
++
++	m := make([]float64, attributes.EndStatType)
++	char.AddAttackMod(character.AttackMod{
++		Base: modifier.NewBase("epochaladvent-4pc", -1),
++		Amount: func(atk *info.AttackEvent, _ info.Target) []float64 {
++			cr := crFor(&atk.Info)
++			if cr == 0 {
++				return nil
++			}
++			m[attributes.CR] = cr
++			return m
++		},
++	})
++
++	// Stellar Swirl reaction contributions are crit-rolled per contributor from their snapshot
++	c.Events.Subscribe(event.OnSpecialReactionAttack, func(args ...any) {
++		ae, ok := args[1].(*info.AttackEvent)
++		if !ok || ae.Info.ActorIndex != char.Index() {
++			return
++		}
++		if ae.Info.AttackTag != attacks.AttackTagReactionStellarSwirl {
++			return
++		}
++		ae.Snapshot.Stats[attributes.CR] += crFor(&ae.Info)
++	}, key+"-reaction")
++
++	return &s, nil
++}
+diff --git a/internal/characters/danica/attack.go b/internal/characters/danica/attack.go
+new file mode 100644
+index 0000000..7753c11
+--- /dev/null
++++ b/internal/characters/danica/attack.go
+@@ -0,0 +1,96 @@
++package danica
++
++import (
++	"fmt"
++
++	"github.com/genshinsim/gcsim/internal/frames"
++	"github.com/genshinsim/gcsim/pkg/core/action"
++	"github.com/genshinsim/gcsim/pkg/core/attacks"
++	"github.com/genshinsim/gcsim/pkg/core/attributes"
++	"github.com/genshinsim/gcsim/pkg/core/combat"
++	"github.com/genshinsim/gcsim/pkg/core/info"
++)
++
++const normalHitNum = 4
++
++var (
++	// guessed: shaped like Diluc's 4-hit chain, N3 split into two instances
++	attackFrames   [][]int
++	attackHitmarks = [][]int{{24}, {39}, {20, 28}, {49}}
++	attackLength   = []int{32, 46, 36, 99}
++
++	chargeFrames  []int
++	chargeHitmark = []int{25, 55}
++)
++
++func init() {
++	attackFrames = make([][]int, normalHitNum)
++	for i := range normalHitNum {
++		hm := attackHitmarks[i][len(attackHitmarks[i])-1]
++		attackFrames[i] = frames.InitNormalCancelSlice(hm, attackLength[i])
++	}
++
++	chargeFrames = frames.InitAbilSlice(80)
++	chargeFrames[action.ActionDash] = chargeHitmark[1]
++	chargeFrames[action.ActionJump] = chargeHitmark[1]
++}
++
++func (c *char) Attack(p map[string]int) (action.Info, error) {
++	for i, mult := range attack[c.NormalCounter] {
++		ai := info.AttackInfo{
++			ActorIndex:         c.Index(),
++			Abil:               fmt.Sprintf("Normal %v", c.NormalCounter),
++			AttackTag:          attacks.AttackTagNormal,
++			ICDTag:             attacks.ICDTagNormalAttack,
++			ICDGroup:           attacks.ICDGroupDefault,
++			StrikeType:         attacks.StrikeTypeBlunt,
++			PoiseDMG:           100,
++			Element:            attributes.Physical,
++			Durability:         25,
++			Mult:               mult[c.TalentLvlAttack()],
++			HitlagFactor:       0.01,
++			HitlagHaltFrames:   0.09 * 60,
++			CanBeDefenseHalted: true,
++		}
++		ap := combat.NewCircleHitOnTargetFanAngle(c.Core.Combat.Player(), info.Point{Y: 0.5}, 2.5, 300)
++		c.Core.QueueAttack(ai, ap, attackHitmarks[c.NormalCounter][i], attackHitmarks[c.NormalCounter][i])
++	}
++
++	defer c.AdvanceNormalIndex()
++
++	return action.Info{
++		Frames:          frames.NewAttackFunc(c.Character, attackFrames),
++		AnimationLength: attackFrames[c.NormalCounter][action.InvalidAction],
++		CanQueueAfter:   attackHitmarks[c.NormalCounter][len(attackHitmarks[c.NormalCounter])-1],
++		State:           action.NormalAttackState,
++	}, nil
++}
++
++// Charged attack: modelled as one cyclic (spinning) hit followed by the final slash.
++func (c *char) ChargeAttack(p map[string]int) (action.Info, error) {
++	ai := info.AttackInfo{
++		ActorIndex: c.Index(),
++		Abil:       "Charged Attack Cyclic",
++		AttackTag:  attacks.AttackTagExtra,
++		ICDTag:     attacks.ICDTagExtraAttack,
++		ICDGroup:   attacks.ICDGroupDefault,
++		StrikeType: attacks.StrikeTypeBlunt,
++		PoiseDMG:   60,
++		Element:    attributes.Physical,
++		Durability: 25,
++		Mult:       chargeCyclic[c.TalentLvlAttack()],
++	}
++	ap := combat.NewCircleHitOnTarget(c.Core.Combat.Player(), nil, 3)
++	c.Core.QueueAttack(ai, ap, chargeHitmark[0], chargeHitmark[0])
++
++	ai.Abil = "Charged Attack Final"
++	ai.Mult = chargeFinal[c.TalentLvlAttack()]
++	c.Core.QueueAttack(ai, ap, chargeHitmark[1], chargeHitmark[1])
++
++	return action.Info{
++		Frames:          frames.NewAbilFunc(chargeFrames),
++		AnimationLength: chargeFrames[action.InvalidAction],
++		CanQueueAfter:   chargeHitmark[1],
++		State:           action.ChargeAttackState,
++	}, nil
++}
+diff --git a/internal/characters/danica/burst.go b/internal/characters/danica/burst.go
+new file mode 100644
+index 0000000..fa912c1
+--- /dev/null
++++ b/internal/characters/danica/burst.go
+@@ -0,0 +1,106 @@
++package danica
++
++import (
++	"github.com/genshinsim/gcsim/internal/frames"
++	"github.com/genshinsim/gcsim/pkg/core/action"
++	"github.com/genshinsim/gcsim/pkg/core/attacks"
++	"github.com/genshinsim/gcsim/pkg/core/attributes"
++	"github.com/genshinsim/gcsim/pkg/core/combat"
++	"github.com/genshinsim/gcsim/pkg/core/glog"
++	"github.com/genshinsim/gcsim/pkg/core/info"
++	"github.com/genshinsim/gcsim/pkg/core/player/character"
++	"github.com/genshinsim/gcsim/pkg/modifier"
++)
++
++var (
++	burstFrames   []int
++	burstHitmarks = []int{40, 55, 62, 69, 85}
++)
++
++const (
++	burstCD      = 18 * 60
++	burstBuffKey = "danica-guardian-maid-form"
++	// Guardian Maid form duration is not given in the leak: assumed 20s.
++	burstBuffDur = 20 * 60
++)
++
++func init() {
++	// guessed frames
++	burstFrames = frames.InitAbilSlice(95)
++	burstFrames[action.ActionAttack] = 92
++	burstFrames[action.ActionSkill] = 92
++	burstFrames[action.ActionDash] = 88
++	burstFrames[action.ActionJump] = 88
++	burstFrames[action.ActionSwap] = 90
++}
++
++// Burst: 5 hits. Hits 1 and 5 become direct Stellar-Conduct DMG while Stellar Radiance is active.
++// Guardian Maid form: party ATK + 10% of Danica's ATK (max +400) for 20s (C1: share x1.8).
++// Danica's ATK is snapshot when the burst is cast (avoids the self-referencing stat loop).
++func (c *char) Burst(p map[string]int) (action.Info, error) {
++	ap := combat.NewCircleHitOnTarget(c.Core.Combat.PrimaryTarget(), nil, 6)
++	for i, hm := range burstHitmarks {
++		c.Core.Tasks.Add(func() {
++			ai := info.AttackInfo{
++				ActorIndex: c.Index(),
++				Abil:       "Burst",
++				AttackTag:  attacks.AttackTagElementalBurst,
++				ICDTag:     attacks.ICDTagElementalBurst,
++				ICDGroup:   attacks.ICDGroupDefault,
++				StrikeType: attacks.StrikeTypeDefault,
++				Element:    attributes.Electro,
++				Durability: 25,
++			}
++			switch i {
++			case 0:
++				ai.Mult = burstHit1[c.TalentLvlBurst()]
++			case 4:
++				ai.Mult = burstHit5[c.TalentLvlBurst()]
++			default:
++				ai.Mult = burstHitMid[c.TalentLvlBurst()]
++			}
++			if (i == 0 || i == 4) && c.inRadiance() {
++				ai.Abil = "Burst (Stellar-Conduct)"
++				ai.AttackTag = attacks.AttackTagDirectStellarConduct
++				ai.ICDTag = attacks.ICDTagNone
++				ai.Durability = 0
++				ai.IgnoreDefPercent = 1
++				ai.Mult = burstHit1SSC[c.TalentLvlBurst()]
++				if i == 4 {
++					ai.Mult = burstHit5SSC[c.TalentLvlBurst()]
++				}
++			}
++			c.Core.QueueAttack(ai, ap, 0, 0)
++		}, hm)
++	}
++
++	c.QueueCharTask(func() {
++		share := burstAtkShare
++		if c.Base.Cons >= 1 {
++			share *= 1.8
++		}
++		amt := min(share*c.TotalAtk(), burstAtkCap)
++		c.Core.Log.NewEvent("danica guardian maid form atk", glog.LogCharacterEvent, c.Index()).Write("atk", amt)
++		m := make([]float64, attributes.EndStatType)
++		m[attributes.ATK] = amt
++		for _, x := range c.Core.Player.Chars() {
++			x.AddStatMod(character.StatMod{
++				Base:         modifier.NewBaseWithHitlag(burstBuffKey, burstBuffDur),
++				AffectedStat: attributes.ATK,
++				Amount: func() []float64 {
++					return m
++				},
++			})
++		}
++	}, burstHitmarks[0])
++
++	c.SetCD(action.ActionBurst, burstCD)
++	c.ConsumeEnergy(5)
++
++	return action.Info{
++		Frames:          frames.NewAbilFunc(burstFrames),
++		AnimationLength: burstFrames[action.InvalidAction],
++		CanQueueAfter:   burstFrames[action.ActionDash],
++		State:           action.BurstState,
++	}, nil
++}
+diff --git a/internal/characters/danica/config.yml b/internal/characters/danica/config.yml
+new file mode 100644
+index 0000000..494858d
+--- /dev/null
++++ b/internal/characters/danica/config.yml
+@@ -0,0 +1,13 @@
++# LOCAL / UNOFFICIAL character (Insider Gaming "Updated V5" Nov 9 2026 + Sportskeeda, provisional).
++# zz_danica.dm.go is HAND-WRITTEN and the catalog entry reuses Eula's curves (ascension swapped
++# to ATK%). Do not run the pipeline for this character.
++use: pipeline
++kind: character
++name: danica
++
++docs:
++  fields:
++    .danica.anchor: Whether the Anchor is active
++    .danica.excitement: Current Excitement (0-100)
++    .danica.special-ready: Whether the next skill press is the Special Skill Guardian Maid
++    .danica.special-count: Special Skills used during the current Anchor (max 5)
+diff --git a/internal/characters/danica/danica.go b/internal/characters/danica/danica.go
+new file mode 100644
+index 0000000..2fee677
+--- /dev/null
++++ b/internal/characters/danica/danica.go
+@@ -0,0 +1,77 @@
++// Package danica implements Danica, 5* Electro claymore user.
++//
++// LOCAL / UNOFFICIAL: based on the Insider Gaming "Updated V5" leak (Nov 9 2026) + Sportskeeda.
++// All numbers are provisional. Base stats are NOT published: the catalog entry copies Eula's
++// 5* claymore curves with the ascension stat swapped to ATK%.
++//
++// Not modelled:
++//   - the on-field "Combat Maid" mode (spear-like NA replacement)
++//   - C2 (numbers disputed)
++//   - plunge attacks
++//
++// Frames are guesses (NA shape copied from Diluc's 4-hit claymore chain).
++package danica
++
++import (
++	tmpl "github.com/genshinsim/gcsim/internal/template/character"
++	"github.com/genshinsim/gcsim/pkg/core"
++	"github.com/genshinsim/gcsim/pkg/core/action"
++	"github.com/genshinsim/gcsim/pkg/core/info"
++	"github.com/genshinsim/gcsim/pkg/core/player/character"
++)
++
++type char struct {
++	*tmpl.Character
++
++	anchorSrc    int
++	anchorPos    info.Point
++	excitement   int
++	specialCount int
++	a4Stacks     int
++}
++
++func NewChar(s *core.Core, w *character.CharWrapper, _ info.CharacterProfile) error {
++	c := char{}
++	c.Character = tmpl.NewWithWrapper(s, w)
++
++	c.EnergyMax = 60
++	c.NormalHitNum = normalHitNum
++	c.SkillCon = 3
++	c.BurstCon = 5
++
++	w.Character = &c
++
++	return nil
++}
++
++func (c *char) Init() error {
++	c.stellarInit()
++	c.anchorInit()
++	c.a4Init()
++	c.c4Init()
++	c.c6Init()
++	return nil
++}
++
++func (c *char) ActionReady(a action.Action, p map[string]int) (bool, action.Failure) {
++	// the Special Skill "Guardian Maid" ignores the normal skill cooldown
++	if a == action.ActionSkill && c.specialReady() {
++		return true, action.NoFailure
++	}
++	return c.Character.ActionReady(a, p)
++}
++
++func (c *char) Condition(fields []string) (any, error) {
++	switch fields[0] {
++	case "anchor":
++		return c.StatusIsActive(anchorKey), nil
++	case "excitement":
++		return c.excitement, nil
++	case "special-ready":
++		return c.specialReady(), nil
++	case "special-count":
++		return c.specialCount, nil
++	default:
++		return c.Character.Condition(fields)
++	}
++}
+diff --git a/internal/characters/danica/passive.go b/internal/characters/danica/passive.go
+new file mode 100644
+index 0000000..0dede8d
+--- /dev/null
++++ b/internal/characters/danica/passive.go
+@@ -0,0 +1,130 @@
++package danica
++
++import (
++	"github.com/genshinsim/gcsim/pkg/core/attacks"
++	"github.com/genshinsim/gcsim/pkg/core/attributes"
++	"github.com/genshinsim/gcsim/pkg/core/event"
++	"github.com/genshinsim/gcsim/pkg/core/glog"
++	"github.com/genshinsim/gcsim/pkg/core/info"
++	"github.com/genshinsim/gcsim/pkg/core/keys"
++	"github.com/genshinsim/gcsim/pkg/core/player/character"
++	"github.com/genshinsim/gcsim/pkg/modifier"
++	"github.com/genshinsim/gcsim/pkg/reactable"
++)
++
++const (
++	a4Key    = "danica-a4"
++	c4ICDKey = "danica-c4-icd"
++	c6Key    = "danica-c6"
++)
++
++func stellarBaseBonus(atk float64) float64 {
++	return min(atk/100.0*0.007, 0.14)
++}
++
++// Passive: enables Stellar reactions (Superconduct -> Stellar-Conduct, same flag Tsaritsa/Odette
++// use) and party Stellar-Conduct base DMG +0.7% per 100 of her ATK, max 14%.
++//
++// Non-stacking with Tsaritsa's identical passive: Tsaritsa always adds hers, so Danica only adds
++// the amount by which her own bonus exceeds Tsaritsa's (net effect: the higher one applies).
++// (Odette's identical passive is not de-duplicated here.)
++func (c *char) stellarInit() {
++	c.Core.Flags.Custom[reactable.StellarConductEnableKey] = 1
++
++	c.Core.Events.Subscribe(event.OnEnemyHit, func(args ...any) {
++		atk := args[1].(*info.AttackEvent)
++		if atk.Info.AttackTag != attacks.AttackTagDirectStellarConduct {
++			return
++		}
++		bonus := stellarBaseBonus(c.TotalAtk())
++		if t, ok := c.Core.Player.ByKey(keys.Tsaritsa); ok {
++			bonus = max(bonus-stellarBaseBonus(t.TotalAtk()), 0)
++		}
++		if bonus <= 0 {
++			return
++		}
++		if c.Core.Flags.LogDebug {
++			c.Core.Log.NewEvent("danica adding stellar base damage", glog.LogCharacterEvent, c.Index()).Write("bonus", bonus)
++		}
++		atk.Info.BaseDmgBonus += bonus
++	}, "danica-stellar-bonus")
++}
++
++// A4: each Special Skill gives Danica +20% ATK (max 3 stacks) until the Anchor ends.
++func (c *char) a4Init() {
++	if c.Base.Ascension < 4 {
++		return
++	}
++	m := make([]float64, attributes.EndStatType)
++	c.AddStatMod(character.StatMod{
++		Base:         modifier.NewBase(a4Key, -1),
++		AffectedStat: attributes.ATKP,
++		Amount: func() []float64 {
++			if c.a4Stacks == 0 || !c.StatusIsActive(anchorKey) {
++				return nil
++			}
++			m[attributes.ATKP] = 0.2 * float64(c.a4Stacks)
++			return m
++		},
++	})
++}
++
++func (c *char) a4OnSpecial() {
++	if c.Base.Ascension < 4 {
++		return
++	}
++	c.a4Stacks = min(c.a4Stacks+1, 3)
++}
++
++// C1: +20 Energy after a Special Skill (burst ATK share x1.8 is in burst.go).
++func (c *char) c1OnSpecial() {
++	if c.Base.Cons < 1 {
++		return
++	}
++	c.AddEnergy("danica-c1", 20)
++}
++
++// C4: when a shielded character deals Stellar-Conduct DMG, the other party members (everyone
++// except Danica) gain 3 Energy. Once per 3.5s.
++func (c *char) c4Init() {
++	if c.Base.Cons < 4 {
++		return
++	}
++	c.Core.Events.Subscribe(event.OnEnemyDamage, func(args ...any) {
++		atk, ok := args[1].(*info.AttackEvent)
++		if !ok || atk.Info.AttackTag != attacks.AttackTagDirectStellarConduct {
++			return
++		}
++		if c.StatusIsActive(c4ICDKey) {
++			return
++		}
++		if !c.Core.Player.Shields.CharacterIsShielded(atk.Info.ActorIndex, c.Core.Player.Active()) {
++			return
++		}
++		c.AddStatus(c4ICDKey, 3.5*60, false)
++		for _, x := range c.Core.Player.Chars() {
++			if x.Index() == c.Index() {
++				continue
++			}
++			x.AddEnergy("danica-c4", 3)
++		}
++	}, "danica-c4")
++}
++
++// C6: while the Anchor is up, party Stellar-Conduct DMG +20%.
++func (c *char) c6Init() {
++	if c.Base.Cons < 6 {
++		return
++	}
++	for _, x := range c.Core.Player.Chars() {
++		x.AddReactBonusMod(character.ReactBonusMod{
++			Base: modifier.NewBase(c6Key, -1),
++			Amount: func(ai info.AttackInfo) float64 {
++				if !c.StatusIsActive(anchorKey) || ai.AttackTag != attacks.AttackTagDirectStellarConduct {
++					return 0
++				}
++				return 0.2
++			},
++		})
++	}
++}
+diff --git a/internal/characters/danica/skill.go b/internal/characters/danica/skill.go
+new file mode 100644
+index 0000000..9decbc0
+--- /dev/null
++++ b/internal/characters/danica/skill.go
+@@ -0,0 +1,265 @@
++package danica
++
++import (
++	"github.com/genshinsim/gcsim/internal/frames"
++	"github.com/genshinsim/gcsim/pkg/core/action"
++	"github.com/genshinsim/gcsim/pkg/core/attacks"
++	"github.com/genshinsim/gcsim/pkg/core/attributes"
++	"github.com/genshinsim/gcsim/pkg/core/combat"
++	"github.com/genshinsim/gcsim/pkg/core/event"
++	"github.com/genshinsim/gcsim/pkg/core/glog"
++	"github.com/genshinsim/gcsim/pkg/core/info"
++	"github.com/genshinsim/gcsim/pkg/core/player/shield"
++	"github.com/genshinsim/gcsim/pkg/enemy"
++	"github.com/genshinsim/gcsim/pkg/modifier"
++	"github.com/genshinsim/gcsim/pkg/reactable"
++)
++
++var (
++	skillFrames   []int
++	specialFrames []int
++)
++
++const (
++	skillHitmark   = 20
++	specialHitmark = 15
++	skillCD        = 18 * 60
++
++	anchorKey      = "danica-anchor"
++	anchorDur      = 25 * 60
++	anchorRadius   = 8
++	coordICDKey    = "danica-anchor-coord-icd"
++	coordICD       = 1.5 * 60
++	excitementKey  = "danica-excitement-icd"
++	excitementICD  = 0.1 * 60
++	excitementGain = 50
++	excitementMax  = 100
++	maxSpecials    = 5
++	shredInterval  = 30
++
++	abilCoord   = "Anchor Coordinated Attack"
++	abilSpecial = "Guardian Maid"
++
++	particleICDKey = "danica-particle-icd"
++	// Energy particle count is unknown in the leak: assume 4 Electro particles per skill cast.
++	particleCount = 4
++
++	// Shield duration is not given in the leak: assumed 15s.
++	shieldDur = 15 * 60
++)
++
++func init() {
++	// guessed frames
++	skillFrames = frames.InitAbilSlice(40)
++	skillFrames[action.ActionAttack] = 38
++	skillFrames[action.ActionBurst] = 38
++	skillFrames[action.ActionDash] = 30
++	skillFrames[action.ActionJump] = 30
++	skillFrames[action.ActionSwap] = 36
++
++	specialFrames = frames.InitAbilSlice(30)
++	specialFrames[action.ActionAttack] = 28
++	specialFrames[action.ActionDash] = 22
++	specialFrames[action.ActionJump] = 22
++	specialFrames[action.ActionSwap] = 26
++}
++
++func (c *char) specialReady() bool {
++	return c.StatusIsActive(anchorKey) && c.excitement >= excitementMax && c.specialCount < maxSpecials
++}
++
++func (c *char) inRadiance() bool {
++	return c.StatusIsActive(reactable.PolestarFieldKey) || c.StatusIsActive(reactable.RadianceSwirlKey)
++}
++
++// Skill: summons an Anchor for 25s at the target. When 100 Excitement is stored, pressing skill
++// instead casts the Special Skill "Guardian Maid".
++func (c *char) Skill(p map[string]int) (action.Info, error) {
++	if c.specialReady() {
++		return c.specialSkill()
++	}
++
++	ai := info.AttackInfo{
++		ActorIndex: c.Index(),
++		Abil:       "Anchor",
++		AttackTag:  attacks.AttackTagElementalArt,
++		ICDTag:     attacks.ICDTagNone,
++		ICDGroup:   attacks.ICDGroupDefault,
++		StrikeType: attacks.StrikeTypeDefault,
++		Element:    attributes.Electro,
++		Durability: 25,
++		Mult:       skillCast[c.TalentLvlSkill()],
++	}
++	pos := c.Core.Combat.PrimaryTarget().Pos()
++	c.Core.QueueAttack(ai, combat.NewCircleHitOnTarget(pos, nil, 4), skillHitmark, skillHitmark, c.particleCB)
++
++	c.QueueCharTask(func() {
++		c.anchorPos = pos
++		c.startAnchor()
++	}, skillHitmark)
++
++	c.SetCDWithDelay(action.ActionSkill, skillCD, skillHitmark-2)
++
++	return action.Info{
++		Frames:          frames.NewAbilFunc(skillFrames),
++		AnimationLength: skillFrames[action.InvalidAction],
++		CanQueueAfter:   skillFrames[action.ActionDash],
++		State:           action.SkillState,
++	}, nil
++}
++
++func (c *char) startAnchor() {
++	src := c.Core.F
++	c.anchorSrc = src
++	c.excitement = 0
++	c.specialCount = 0
++	c.a4Stacks = 0
++	c.AddStatus(anchorKey, anchorDur, false)
++	c.shredTick(src)
++}
++
++// Special Skill "Guardian Maid": consumes 100 Excitement, deals direct Stellar-Conduct DMG,
++// refreshes the Anchor to 25s and shields the active character. Max 5 per Anchor.
++func (c *char) specialSkill() (action.Info, error) {
++	c.excitement -= excitementMax
++	c.specialCount++
++
++	ai := info.AttackInfo{
++		ActorIndex:       c.Index(),
++		Abil:             abilSpecial + " (Stellar-Conduct)",
++		AttackTag:        attacks.AttackTagDirectStellarConduct,
++		ICDTag:           attacks.ICDTagNone,
++		ICDGroup:         attacks.ICDGroupDefault,
++		StrikeType:       attacks.StrikeTypeDefault,
++		Element:          attributes.Electro,
++		Mult:             guardianMaid[c.TalentLvlSkill()],
++		IgnoreDefPercent: 1,
++	}
++	c.Core.QueueAttack(ai, combat.NewCircleHitOnTarget(c.anchorPos, nil, 5), specialHitmark, specialHitmark)
++
++	c.QueueCharTask(func() {
++		// refresh the Anchor (keeps the same anchor source so the special count persists)
++		c.AddStatus(anchorKey, anchorDur, false)
++
++		// Shield on the active character: 420.2% ATK + 3220, 250% Electro absorption
++		// (Electro shields get 2.5x vs Electro in shield.Tmpl).
++		c.Core.Player.Shields.Add(&shield.Tmpl{
++			ActorIndex: c.Index(),
++			Target:     c.Core.Player.Active(),
++			Src:        c.Core.F,
++			ShieldType: shield.DanicaSkill,
++			Name:       "Guardian Maid (Shield)",
++			HP:         shieldPct[c.TalentLvlSkill()]*c.TotalAtk() + shieldFlatBase,
++			Ele:        attributes.Electro,
++			Expires:    c.Core.F + shieldDur,
++		})
++
++		c.a4OnSpecial()
++		c.c1OnSpecial()
++	}, specialHitmark)
++
++	return action.Info{
++		Frames:          frames.NewAbilFunc(specialFrames),
++		AnimationLength: specialFrames[action.InvalidAction],
++		CanQueueAfter:   specialFrames[action.ActionDash],
++		State:           action.SkillState,
++	}, nil
++}
++
++// anchorInit: coordinated attacks + Excitement gain while the Anchor is up.
++func (c *char) anchorInit() {
++	c.Core.Events.Subscribe(event.OnEnemyHit, func(args ...any) {
++		if !c.StatusIsActive(anchorKey) {
++			return
++		}
++		atk := args[1].(*info.AttackEvent)
++		if atk.Info.ActorIndex != c.Core.Player.Active() {
++			return
++		}
++		switch atk.Info.Element {
++		case attributes.Electro, attributes.Cryo:
++		default:
++			return
++		}
++		if atk.Info.Abil == abilCoord {
++			return
++		}
++
++		// Excitement: +50 per active teammate Electro/Cryo hit (once per 0.1s)
++		if atk.Info.ActorIndex != c.Index() && !c.StatusIsActive(excitementKey) && c.excitement < excitementMax {
++			c.AddStatus(excitementKey, excitementICD, false)
++			c.excitement = min(c.excitement+excitementGain, excitementMax)
++			c.Core.Log.NewEvent("danica excitement", glog.LogCharacterEvent, c.Index()).Write("excitement", c.excitement)
++		}
++
++		// off-field coordinated attack, once per 1.5s
++		if c.StatusIsActive(coordICDKey) {
++			return
++		}
++		c.AddStatus(coordICDKey, coordICD, false)
++		ai := info.AttackInfo{
++			ActorIndex: c.Index(),
++			Abil:       abilCoord,
++			AttackTag:  attacks.AttackTagElementalArt,
++			ICDTag:     attacks.ICDTagElementalArt,
++			ICDGroup:   attacks.ICDGroupDefault,
++			StrikeType: attacks.StrikeTypeDefault,
++			Element:    attributes.Electro,
++			Durability: 25,
++			Mult:       anchorCoord[c.TalentLvlSkill()],
++		}
++		c.Core.QueueAttack(ai, combat.NewCircleHitOnTarget(c.Core.Combat.PrimaryTarget(), nil, 2.5), 0, 10)
++	}, "danica-anchor-hook")
++}
++
++// A1 / RES shred: enemies near the Anchor get Electro RES -15%. Inside a Polestar Field / Stellar
++// Radiance: Electro RES -30% total and Cryo RES -30%.
++func (c *char) shredTick(src int) {
++	if c.anchorSrc != src || !c.StatusIsActive(anchorKey) {
++		if c.anchorSrc == src {
++			c.a4Stacks = 0
++		}
++		return
++	}
++	c.Core.Tasks.Add(func() { c.shredTick(src) }, shredInterval)
++
++	if c.Base.Ascension < 1 {
++		return
++	}
++	electro := -0.15
++	cryo := 0.0
++	if c.inRadiance() {
++		electro = -0.30
++		cryo = -0.30
++	}
++	ap := combat.NewCircleHitOnTarget(c.anchorPos, nil, anchorRadius)
++	for _, t := range c.Core.Combat.EnemiesWithinArea(ap, nil) {
++		e, ok := t.(*enemy.Enemy)
++		if !ok {
++			continue
++		}
++		e.AddResistMod(info.ResistMod{
++			Base:  modifier.NewBaseWithHitlag("danica-a1-electro", shredInterval+30),
++			Ele:   attributes.Electro,
++			Value: electro,
++		})
++		if cryo != 0 {
++			e.AddResistMod(info.ResistMod{
++				Base:  modifier.NewBaseWithHitlag("danica-a1-cryo", shredInterval+30),
++				Ele:   attributes.Cryo,
++				Value: cryo,
++			})
++		}
++	}
++}
++
++func (c *char) particleCB(a info.AttackCB) {
++	if a.Target.Type() != info.TargettableEnemy {
++		return
++	}
++	if c.StatusIsActive(particleICDKey) {
++		return
++	}
++	c.AddStatus(particleICDKey, 0.5*60, true)
++	c.Core.QueueParticle(c.Base.Key.String(), particleCount, attributes.Electro, c.ParticleDelay)
++}
+diff --git a/internal/characters/danica/zz_danica.dm.go b/internal/characters/danica/zz_danica.dm.go
+new file mode 100644
+index 0000000..08c0e67
+--- /dev/null
++++ b/internal/characters/danica/zz_danica.dm.go
+@@ -0,0 +1,80 @@
++// Hand-written (not generated by "pipeline"): Danica is not in the game data yet.
++//
++// Numbers: Insider Gaming "Updated V5" leak (Nov 9 2026) + Sportskeeda, talent level 10,
++// PROVISIONAL. Other talent levels are extrapolated from the level 10 value with the standard
++// Genshin talent scaling ratios. Everything scales with ATK.
++
++package danica
++
++import (
++	"fmt"
++	"slices"
++
++	"github.com/genshinsim/gcsim/pkg/core"
++	"github.com/genshinsim/gcsim/pkg/core/action"
++	"github.com/genshinsim/gcsim/pkg/core/keys"
++	"github.com/genshinsim/gcsim/pkg/gcs/validation"
++)
++
++func init() {
++	core.RegisterCharFunc(keys.Danica, NewChar)
++	paramsFor := map[action.Action][]string{}
++	validation.RegisterCharParamValidationFunc(keys.Danica, func(a action.Action, keys []string) error {
++		valid, ok := paramsFor[a]
++		if !ok {
++			return nil
++		}
++		for _, v := range keys {
++			if !slices.Contains(valid, v) {
++				return fmt.Errorf("key %v is invalid for action %v", v, a)
++			}
++		}
++		return nil
++	})
++}
++
++var (
++	naScaling   = []float64{1, 1.0814, 1.1628, 1.2791, 1.3605, 1.4535, 1.5814, 1.7093, 1.8372, 1.9767, 2.1366, 2.3246, 2.5126, 2.7006, 2.9057}
++	abilScaling = []float64{1, 1.075, 1.15, 1.25, 1.325, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0, 2.125, 2.25, 2.375}
++)
++
++func lv10(v float64, scaling []float64) []float64 {
++	out := make([]float64, len(scaling))
++	for i, s := range scaling {
++		out[i] = v * s / scaling[9]
++	}
++	return out
++}
++
++func na(v float64) []float64   { return lv10(v, naScaling) }
++func abil(v float64) []float64 { return lv10(v, abilScaling) }
++
++var (
++	// Normal Attack (claymore, Physical). attack[hit][instance][talent lvl]
++	attack = [][][]float64{
++		{na(1.255)},
++		{na(1.148)},
++		{na(0.749), na(0.749)},
++		{na(1.835)},
++	}
++	chargeCyclic = na(1.236)
++	chargeFinal  = na(2.24)
++	// Plunge 147.4% / low 295% / high 368% are known but plunges are not implemented.
++
++	// Elemental Skill
++	// Initial Anchor cast damage is not in the leak: assumed 100% ATK.
++	skillCast      = abil(1.0)
++	anchorCoord    = abil(0.685) // off-field coordinated attack
++	guardianMaid   = abil(1.221) // Special Skill, direct Stellar-Conduct
++	shieldPct      = abil(4.202) // shield: 420.2% ATK + 3220
++	shieldFlatBase = 3220.0      // only the lv10 flat value is known; kept flat for all levels
++
++	// Elemental Burst
++	burstHit1     = abil(1.346)
++	burstHit1SSC  = abil(0.796)
++	burstHitMid   = abil(0.213) // x3
++	burstHit5     = abil(1.559)
++	burstHit5SSC  = abil(1.193)
++	burstAtkShare = 0.10
++	burstAtkCap   = 400.0
++)
+diff --git a/internal/characters/tsaritsa/aimed.go b/internal/characters/tsaritsa/aimed.go
+new file mode 100644
+index 0000000..8bf3f4c
+--- /dev/null
++++ b/internal/characters/tsaritsa/aimed.go
+@@ -0,0 +1,88 @@
++package tsaritsa
++
++import (
++	"errors"
++	"fmt"
++
++	"github.com/genshinsim/gcsim/internal/frames"
++	"github.com/genshinsim/gcsim/pkg/core/action"
++	"github.com/genshinsim/gcsim/pkg/core/attacks"
++	"github.com/genshinsim/gcsim/pkg/core/attributes"
++	"github.com/genshinsim/gcsim/pkg/core/combat"
++	"github.com/genshinsim/gcsim/pkg/core/info"
++)
++
++// guessed frames, copied from Ganyu's aimed shot / fully-charged (Lv1) shot
++var (
++	aimedFrames   [][]int
++	aimedHitmarks = []int{15, 74}
++)
++
++func init() {
++	aimedFrames = make([][]int, 2)
++
++	aimedFrames[0] = frames.InitAbilSlice(25)
++	aimedFrames[0][action.ActionDash] = aimedHitmarks[0]
++	aimedFrames[0][action.ActionJump] = aimedHitmarks[0]
++
++	aimedFrames[1] = frames.InitAbilSlice(85)
++	aimedFrames[1][action.ActionDash] = aimedHitmarks[1]
++	aimedFrames[1][action.ActionJump] = aimedHitmarks[1]
++}
++
++func (c *char) Aimed(p map[string]int) (action.Info, error) {
++	if c.StatusIsActive(gloryKey) {
++		return action.Info{}, errors.New("tsaritsa: charged/aimed attacks are disabled during Glory")
++	}
++
++	hold, ok := p["hold"]
++	if !ok {
++		hold = attacks.AimParamLv1
++	}
++	switch hold {
++	case attacks.AimParamPhys:
++	case attacks.AimParamLv1:
++	default:
++		return action.Info{}, fmt.Errorf("invalid hold param supplied, got %v", hold)
++	}
++	travel, ok := p["travel"]
++	if !ok {
++		travel = 10
++	}
++	weakspot := p["weakspot"]
++
++	ai := info.AttackInfo{
++		ActorIndex:           c.Index(),
++		Abil:                 "Fully-Charged Aimed Shot",
++		AttackTag:            attacks.AttackTagExtra,
++		ICDTag:               attacks.ICDTagNone,
++		ICDGroup:             attacks.ICDGroupDefault,
++		StrikeType:           attacks.StrikeTypePierce,
++		Element:              attributes.Cryo,
++		Durability:           25,
++		Mult:                 fullaim[c.TalentLvlAttack()],
++		HitWeakPoint:         weakspot == 1,
++		HitlagHaltFrames:     0.12 * 60,
++		HitlagOnHeadshotOnly: true,
++		IsDeployable:         true,
++	}
++	if hold < attacks.AimParamLv1 {
++		ai.Abil = "Aimed Shot"
++		ai.Element = attributes.Physical
++		ai.Mult = aim[c.TalentLvlAttack()]
++	}
++
++	c.Core.QueueAttack(
++		ai,
++		combat.NewBoxHit(c.Core.Combat.Player(), c.Core.Combat.PrimaryTarget(), info.Point{Y: -0.5}, 0.1, 1),
++		aimedHitmarks[hold],
++		aimedHitmarks[hold]+travel,
++	)
++
++	return action.Info{
++		Frames:          frames.NewAbilFunc(aimedFrames[hold]),
++		AnimationLength: aimedFrames[hold][action.InvalidAction],
++		CanQueueAfter:   aimedHitmarks[hold],
++		State:           action.AimState,
++	}, nil
++}
+diff --git a/internal/characters/tsaritsa/asc.go b/internal/characters/tsaritsa/asc.go
+new file mode 100644
+index 0000000..df1155b
+--- /dev/null
++++ b/internal/characters/tsaritsa/asc.go
+@@ -0,0 +1,74 @@
++package tsaritsa
++
++import (
++	"github.com/genshinsim/gcsim/pkg/core/attacks"
++	"github.com/genshinsim/gcsim/pkg/core/attributes"
++	"github.com/genshinsim/gcsim/pkg/core/event"
++	"github.com/genshinsim/gcsim/pkg/core/glog"
++	"github.com/genshinsim/gcsim/pkg/core/info"
++	"github.com/genshinsim/gcsim/pkg/core/player/character"
++	"github.com/genshinsim/gcsim/pkg/modifier"
++)
++
++const (
++	a1Key = "tsaritsa-a1"
++	a1Dur = 20 * 60
++	a1CD  = 0.12
++	a4Key = "tsaritsa-a4"
++
++	// mirrors the unexported reactable sswStackKey ("stellar-swirl" + "-stacks")
++	stellarVortexStacksFlag = "stellar-swirl-stacks"
++)
++
++// A1: after using her Elemental Skill, all party members gain +12% CRIT DMG for 20s.
++// (C4: when cast as Glory the bonus is x1.3.)
++func (c *char) a1OnSkill(isGlory bool) {
++	if c.Base.Ascension < 1 {
++		return
++	}
++	m := make([]float64, attributes.EndStatType)
++	m[attributes.CD] = a1CD
++	if isGlory {
++		m[attributes.CD] *= c.c4Mult()
++	}
++	for _, x := range c.Core.Player.Chars() {
++		x.AddStatMod(character.StatMod{
++			Base:         modifier.NewBaseWithHitlag(a1Key, a1Dur),
++			AffectedStat: attributes.CD,
++			Amount: func() []float64 {
++				return m
++			},
++		})
++	}
++}
++
++// A4: while Tsaritsa is in the party the Stellar Swirl reaction's base multiplier is increased by
++// 10% (modelled as +10% Base DMG on Stellar Swirl reaction DMG), and Stellar Vortexes start at
++// level 2. gcsim has no "Stellar Prism" concept, so that part is not implemented.
++func (c *char) a4Init() {
++	if c.Base.Ascension < 4 {
++		return
++	}
++
++	c.Core.Events.Subscribe(event.OnSpecialReactionAttack, func(args ...any) {
++		atk := args[1].(*info.AttackEvent)
++		if atk.Info.AttackTag != attacks.AttackTagReactionStellarSwirl {
++			return
++		}
++		atk.Info.BaseDmgBonus += 0.10
++	}, a4Key+"-ssw-base")
++
++	// OnStellarSwirl is emitted before the reactable adds a vortex stack. If no vortex exists yet,
++	// pre-seed the stack counter at 1 so the new vortex starts at level 2.
++	c.Core.Events.Subscribe(event.OnStellarSwirl, func(args ...any) {
++		for _, g := range c.Core.Combat.Gadgets() {
++			if g != nil && g.GadgetTyp() == info.GadgetTypStellarVortex {
++				return
++			}
++		}
++		if c.Core.Flags.Custom[stellarVortexStacksFlag] < 1 {
++			c.Core.Flags.Custom[stellarVortexStacksFlag] = 1
++			c.Core.Log.NewEvent("tsaritsa a4: stellar vortex starts at level 2", glog.LogCharacterEvent, c.Index())
++		}
++	}, a4Key+"-vortex")
++}
+diff --git a/internal/characters/tsaritsa/attack.go b/internal/characters/tsaritsa/attack.go
+new file mode 100644
+index 0000000..0c87422
+--- /dev/null
++++ b/internal/characters/tsaritsa/attack.go
+@@ -0,0 +1,123 @@
++package tsaritsa
++
++import (
++	"fmt"
++
++	"github.com/genshinsim/gcsim/internal/frames"
++	"github.com/genshinsim/gcsim/pkg/core/action"
++	"github.com/genshinsim/gcsim/pkg/core/attacks"
++	"github.com/genshinsim/gcsim/pkg/core/attributes"
++	"github.com/genshinsim/gcsim/pkg/core/combat"
++	"github.com/genshinsim/gcsim/pkg/core/info"
++)
++
++const normalHitNum = 5
++
++var (
++	// bow normal attacks: guessed frames in the shape of Ganyu's bow chain
++	attackFrames   [][]int
++	attackHitmarks = [][]int{{14}, {14}, {14, 21}, {15, 21, 27}, {28}}
++	attackLength   = []int{20, 27, 34, 40, 60}
++
++	// Glory spear chain: frames copied from the shape of Shenhe's (polearm) 5-hit chain, with the
++	// extra instances spread out over the swing
++	gloryFrames   [][]int
++	gloryHitmarks = [][]int{{14}, {12, 18}, {19}, {10, 15, 20}, {14, 20, 26}}
++	gloryLength   = []int{23, 29, 33, 30, 49}
++)
++
++func init() {
++	attackFrames = make([][]int, normalHitNum)
++	gloryFrames = make([][]int, normalHitNum)
++	for i := range normalHitNum {
++		hm := attackHitmarks[i][len(attackHitmarks[i])-1]
++		attackFrames[i] = frames.InitNormalCancelSlice(hm, attackLength[i])
++
++		ghm := gloryHitmarks[i][len(gloryHitmarks[i])-1]
++		gloryFrames[i] = frames.InitNormalCancelSlice(ghm, gloryLength[i])
++	}
++}
++
++func (c *char) Attack(p map[string]int) (action.Info, error) {
++	if c.StatusIsActive(gloryKey) {
++		return c.gloryAttack()
++	}
++
++	travel, ok := p["travel"]
++	if !ok {
++		travel = 10
++	}
++
++	for i, mult := range attack[c.NormalCounter] {
++		ai := info.AttackInfo{
++			ActorIndex: c.Index(),
++			Abil:       fmt.Sprintf("Normal %v", c.NormalCounter),
++			AttackTag:  attacks.AttackTagNormal,
++			ICDTag:     attacks.ICDTagNone,
++			ICDGroup:   attacks.ICDGroupDefault,
++			StrikeType: attacks.StrikeTypePierce,
++			Element:    attributes.Physical,
++			Durability: 25,
++			Mult:       mult[c.TalentLvlAttack()],
++		}
++		hm := attackHitmarks[c.NormalCounter][i]
++		c.Core.QueueAttack(
++			ai,
++			combat.NewBoxHit(c.Core.Combat.Player(), c.Core.Combat.PrimaryTarget(), info.Point{Y: -0.5}, 0.1, 1),
++			hm,
++			hm+travel,
++		)
++	}
++
++	defer c.AdvanceNormalIndex()
++
++	return action.Info{
++		Frames:          frames.NewAttackFunc(c.Character, attackFrames),
++		AnimationLength: attackFrames[c.NormalCounter][action.InvalidAction],
++		CanQueueAfter:   attackHitmarks[c.NormalCounter][0],
++		State:           action.NormalAttackState,
++	}, nil
++}
++
++// Glory: her normal attacks become a 5-hit Cryo spear chain that cannot be infused or
++// overridden. Inside a Radiance state the final instance of each hit becomes Stellar DMG instead.
++func (c *char) gloryAttack() (action.Info, error) {
++	n := c.NormalCounter
++	hits := glory[n]
++	for i, mult := range hits {
++		ai := info.AttackInfo{
++			ActorIndex:     c.Index(),
++			Abil:           fmt.Sprintf("Glory Normal %v", n),
++			AttackTag:      attacks.AttackTagNormal,
++			ICDTag:         attacks.ICDTagNormalAttack,
++			ICDGroup:       attacks.ICDGroupDefault,
++			StrikeType:     attacks.StrikeTypeSpear,
++			Element:        attributes.Cryo,
++			Durability:     25,
++			Mult:           mult[c.TalentLvlSkill()],
++			IgnoreInfusion: true,
++		}
++		ap := combat.NewCircleHitOnTargetFanAngle(c.Core.Combat.Player(), info.Point{Y: 0.5}, 3, 270)
++		final := i == len(hits)-1
++		c.QueueCharTask(func() {
++			atk := ai
++			if final {
++				if typ := c.stellarState(); typ != stellarNone {
++					atk = c.stellarAI(fmt.Sprintf("Glory Normal %v", n), typ,
++						glorySSC[n][c.TalentLvlSkill()], glorySSw[n][c.TalentLvlSkill()])
++					atk.StrikeType = attacks.StrikeTypeSpear
++				}
++			}
++			c.Core.QueueAttack(atk, ap, 0, 0)
++		}, gloryHitmarks[n][i])
++	}
++
++	defer c.AdvanceNormalIndex()
++
++	return action.Info{
++		Frames:          frames.NewAttackFunc(c.Character, gloryFrames),
++		AnimationLength: gloryFrames[n][action.InvalidAction],
++		CanQueueAfter:   gloryHitmarks[n][0],
++		State:           action.NormalAttackState,
++	}, nil
++}
+diff --git a/internal/characters/tsaritsa/burst.go b/internal/characters/tsaritsa/burst.go
+new file mode 100644
+index 0000000..200407a
+--- /dev/null
++++ b/internal/characters/tsaritsa/burst.go
+@@ -0,0 +1,165 @@
++package tsaritsa
++
++import (
++	"github.com/genshinsim/gcsim/internal/frames"
++	"github.com/genshinsim/gcsim/pkg/core/action"
++	"github.com/genshinsim/gcsim/pkg/core/attacks"
++	"github.com/genshinsim/gcsim/pkg/core/attributes"
++	"github.com/genshinsim/gcsim/pkg/core/combat"
++	"github.com/genshinsim/gcsim/pkg/core/info"
++	"github.com/genshinsim/gcsim/pkg/core/player/character"
++	"github.com/genshinsim/gcsim/pkg/modifier"
++)
++
++var burstFrames []int
++
++const (
++	burstHitmark = 50
++	burstCD      = 18 * 60
++
++	burstBenevolenceKey = "tsaritsa-burst-benevolence"
++	burstBenevolenceDur = 20 * 60
++	burstStellarBuff    = 0.30
++
++	burstGloryKey  = "tsaritsa-burst-glory"
++	burstGloryDur  = 14 * 60
++	annihilationCD = 60 // gap between Annihilation stages (guess)
++
++	abilGloryBurst   = "Glory Burst"
++	abilAnnihilation = "Annihilation"
++)
++
++func init() {
++	// guessed frames
++	burstFrames = frames.InitAbilSlice(65)
++	burstFrames[action.ActionAttack] = 62
++	burstFrames[action.ActionSkill] = 62
++	burstFrames[action.ActionDash] = 60
++	burstFrames[action.ActionSwap] = 60
++}
++
++// Benevolence burst: the party gains +30% Stellar DMG for 20s.
++func (c *char) burstInit() {
++	for _, x := range c.Core.Player.Chars() {
++		x.AddReactBonusMod(character.ReactBonusMod{
++			Base: modifier.NewBase(burstBenevolenceKey+"-stellar-dmg", -1),
++			Amount: func(ai info.AttackInfo) float64 {
++				if !c.StatusIsActive(burstBenevolenceKey) {
++					return 0
++				}
++				if !isStellarTag(ai.AttackTag) {
++					return 0
++				}
++				return burstStellarBuff
++			},
++		})
++	}
++}
++
++func (c *char) Burst(p map[string]int) (action.Info, error) {
++	src := c.Core.F
++	c.burstSrc = src
++
++	if c.StatusIsActive(gloryKey) {
++		c.burstGlory(src)
++	} else {
++		c.burstBenevolence(src)
++	}
++
++	c.SetCD(action.ActionBurst, burstCD)
++	c.ConsumeEnergy(5)
++
++	return action.Info{
++		Frames:          frames.NewAbilFunc(burstFrames),
++		AnimationLength: burstFrames[action.InvalidAction],
++		CanQueueAfter:   burstFrames[action.ActionSwap],
++		State:           action.BurstState,
++	}, nil
++}
++
++// Benevolence mode: AoE Cryo DMG. Freezes the Crown's timer for the burst duration (modelled by
++// extending the Crown by 20s), grants the party +30% Stellar DMG for 20s, and during it the Crown
++// adds one extra Stellar hit every 2s. When the 20s end she triggers Triumph.
++func (c *char) burstBenevolence(src int) {
++	ai := info.AttackInfo{
++		ActorIndex: c.Index(),
++		Abil:       "Benevolence Burst",
++		AttackTag:  attacks.AttackTagElementalBurst,
++		ICDTag:     attacks.ICDTagElementalBurst,
++		ICDGroup:   attacks.ICDGroupDefault,
++		StrikeType: attacks.StrikeTypeDefault,
++		Element:    attributes.Cryo,
++		Durability: 50,
++		Mult:       burstTap[c.TalentLvlBurst()],
++	}
++	ap := combat.NewCircleHitOnTarget(c.Core.Combat.Player(), nil, 7)
++	c.Core.QueueAttack(ai, ap, burstHitmark, burstHitmark)
++
++	c.Core.Tasks.Add(func() {
++		c.ExtendStatus(crownKey, burstBenevolenceDur)
++		c.AddStatus(burstBenevolenceKey, burstBenevolenceDur, false)
++	}, burstHitmark)
++
++	c.Core.Tasks.Add(func() {
++		if c.burstSrc != src {
++			return
++		}
++		tai := c.stellarAI("Triumph", c.stellarStateOrParty(), triumphSSC[c.TalentLvlBurst()], triumphSSw[c.TalentLvlBurst()])
++		c.Core.QueueAttack(tai, combat.NewCircleHitOnTarget(c.Core.Combat.PrimaryTarget(), nil, 7), 0, 0)
++	}, burstHitmark+burstBenevolenceDur)
++}
++
++// Glory mode: an initial Stellar hit, and Glory's duration is frozen (modelled by extending
++// Glory by 14s). After 14s comes Annihilation in three stages.
++//
++// Sealing (party can't swap; Stellar DMG / her NAs shorten the seal) is NOT modelled: swaps are
++// not blocked and Annihilation always fires after the full 14s.
++func (c *char) burstGlory(src int) {
++	c.Core.Tasks.Add(func() {
++		ai := c.stellarAI(abilGloryBurst, c.stellarStateOrParty(), gloryBurstSSC[c.TalentLvlBurst()], gloryBurstSSw[c.TalentLvlBurst()])
++		c.Core.QueueAttack(ai, combat.NewCircleHitOnTarget(c.Core.Combat.Player(), nil, 7), 0, 0)
++		c.ExtendStatus(gloryKey, burstGloryDur)
++		c.AddStatus(burstGloryKey, burstGloryDur, false)
++	}, burstHitmark)
++
++	start := burstHitmark + burstGloryDur
++	c.Core.Tasks.Add(func() {
++		if c.burstSrc != src {
++			return
++		}
++		ap := combat.NewCircleHitOnTarget(c.Core.Combat.PrimaryTarget(), nil, 6)
++		cai := info.AttackInfo{
++			ActorIndex: c.Index(),
++			Abil:       abilAnnihilation + " Stage 1",
++			AttackTag:  attacks.AttackTagElementalBurst,
++			ICDTag:     attacks.ICDTagElementalBurst,
++			ICDGroup:   attacks.ICDGroupDefault,
++			StrikeType: attacks.StrikeTypeDefault,
++			Element:    attributes.Cryo,
++			Durability: 25,
++			Mult:       annihilation1[c.TalentLvlBurst()],
++		}
++		for i := range 5 {
++			c.Core.QueueAttack(cai, ap, 0, i*6)
++		}
++		typ := c.stellarStateOrParty()
++		s1 := c.stellarAI(abilAnnihilation+" Stage 1", typ, annihilation1C[c.TalentLvlBurst()], annihilation1W[c.TalentLvlBurst()])
++		c.Core.QueueAttack(s1, ap, 0, 30)
++	}, start)
++
++	c.Core.Tasks.Add(func() {
++		if c.burstSrc != src {
++			return
++		}
++		s2 := c.stellarAI(abilAnnihilation+" Stage 2", c.stellarStateOrParty(), annihilation2C[c.TalentLvlBurst()], annihilation2W[c.TalentLvlBurst()])
++		c.Core.QueueAttack(s2, combat.NewCircleHitOnTarget(c.Core.Combat.PrimaryTarget(), nil, 6), 0, 0)
++	}, start+annihilationCD)
++
++	c.Core.Tasks.Add(func() {
++		if c.burstSrc != src {
++			return
++		}
++		s3 := c.stellarAI(abilAnnihilation+" Stage 3", c.stellarStateOrParty(), annihilation3C[c.TalentLvlBurst()], annihilation3W[c.TalentLvlBurst()])
++		c.Core.QueueAttack(s3, combat.NewCircleHitOnTarget(c.Core.Combat.PrimaryTarget(), nil, 7), 0, 0)
++	}, start+2*annihilationCD)
++}
+diff --git a/internal/characters/tsaritsa/config.yml b/internal/characters/tsaritsa/config.yml
+new file mode 100644
+index 0000000..63ffdd6
+--- /dev/null
++++ b/internal/characters/tsaritsa/config.yml
+@@ -0,0 +1,13 @@
++# LOCAL / UNOFFICIAL character (7.3 beta V5 leak numbers, provisional).
++# Tsaritsa is not in the game data yet, so zz_tsaritsa.dm.go is HAND-WRITTEN and the catalog
++# entry reuses Ganyu's base stats. Do not run the pipeline for this character: it would fail to
++# find her in the excel data and/or overwrite the hand-written talent tables.
++use: pipeline
++kind: character
++name: tsaritsa
++
++docs:
++  fields:
++    .tsaritsa.glory: Whether Glory (hold skill) is active
++    .tsaritsa.crown: Whether the Azure Star Crown (tap skill) is active
++    .tsaritsa.stellar: Current Radiance state (0 none, 1 Stellar-Conduct, 2 Stellar Swirl)
+diff --git a/internal/characters/tsaritsa/cons.go b/internal/characters/tsaritsa/cons.go
+new file mode 100644
+index 0000000..3acb6b3
+--- /dev/null
++++ b/internal/characters/tsaritsa/cons.go
+@@ -0,0 +1,165 @@
++package tsaritsa
++
++import (
++	"strings"
++
++	"github.com/genshinsim/gcsim/pkg/core/attacks"
++	"github.com/genshinsim/gcsim/pkg/core/attributes"
++	"github.com/genshinsim/gcsim/pkg/core/combat"
++	"github.com/genshinsim/gcsim/pkg/core/event"
++	"github.com/genshinsim/gcsim/pkg/core/info"
++	"github.com/genshinsim/gcsim/pkg/core/player/character"
++	"github.com/genshinsim/gcsim/pkg/modifier"
++)
++
++const (
++	c1Key             = "tsaritsa-c1"
++	c2BenevolenceKey  = "tsaritsa-c2-benevolence"
++	c2BenevolenceDur  = 30 * 60
++	c2GloryKey        = "tsaritsa-c2-glory"
++	c2GloryDur        = 15 * 60
++	c2StellarCD       = 0.60
++	c2GloryDmg        = 1.25
++	c6ICDKey          = "tsaritsa-c6-icd"
++	c6ICD             = 15 * 60
++	c6MultConduct     = 2.0 // "200%" stage-3 Annihilation, read as 200% ATK
++	c6MultSwirl       = 3.0 // same 1 : 1.5 Conduct : Swirl ratio as the rest of the kit
++	abilGloryNormal   = "Glory Normal"
++	abilAnnihilationC = "Annihilation Stage 3 (C6)"
++)
++
++// C4: Glory's CRIT DMG / ATK / EM bonuses are x1.3.
++func (c *char) c4Mult() float64 {
++	if c.Base.Cons < 4 {
++		return 1
++	}
++	return 1.3
++}
++
++// C1: Glory additionally gives +15% ATK to Cryo party members and +60 EM to the others, for the
++// 15s Glory duration. (Tsaritsa herself is Cryo, so she gets the ATK bonus.)
++func (c *char) c1OnGlory() {
++	if c.Base.Cons < 1 {
++		return
++	}
++	mult := c.c4Mult()
++	for _, x := range c.Core.Player.Chars() {
++		m := make([]float64, attributes.EndStatType)
++		stat := attributes.EM
++		if x.Base.Element == attributes.Cryo {
++			stat = attributes.ATKP
++			m[attributes.ATKP] = 0.15 * mult
++		} else {
++			m[attributes.EM] = 60 * mult
++		}
++		x.AddStatMod(character.StatMod{
++			Base:         modifier.NewBaseWithHitlag(c1Key, gloryDur),
++			AffectedStat: stat,
++			Amount: func() []float64 {
++				return m
++			},
++		})
++	}
++}
++
++func isGloryAbil(abil string) bool {
++	return strings.HasPrefix(abil, abilGloryNormal) ||
++		strings.HasPrefix(abil, abilGloryBurst) ||
++		(strings.HasPrefix(abil, abilAnnihilation) && !strings.HasPrefix(abil, abilAnnihilationC))
++}
++
++// C2:
++//   - Benevolence: party +60% CRIT DMG on Stellar DMG for 30s after the Skill.
++//   - Glory: +125% DMG on her NAs, Glory burst and Annihilation for 15s after the Skill. Direct
++//     Stellar DMG ignores DMG% in gcsim, so for the Stellar pieces it is applied as a Stellar
++//     reaction DMG bonus instead.
++func (c *char) c2Init() {
++	if c.Base.Cons < 2 {
++		return
++	}
++
++	mCD := make([]float64, attributes.EndStatType)
++	mCD[attributes.CD] = c2StellarCD
++	for _, x := range c.Core.Player.Chars() {
++		x.AddAttackMod(character.AttackMod{
++			Base: modifier.NewBase(c2BenevolenceKey, -1),
++			Amount: func(atk *info.AttackEvent, _ info.Target) []float64 {
++				if !c.StatusIsActive(c2BenevolenceKey) {
++					return nil
++				}
++				if !atk.Info.AttackTag.IsStellarDirect() {
++					return nil
++				}
++				return mCD
++			},
++		})
++	}
++	c.Core.Events.Subscribe(event.OnSpecialReactionAttack, func(args ...any) {
++		atk := args[1].(*info.AttackEvent)
++		if atk.Info.AttackTag != attacks.AttackTagReactionStellarSwirl {
++			return
++		}
++		if !c.StatusIsActive(c2BenevolenceKey) {
++			return
++		}
++		atk.Snapshot.Stats[attributes.CD] += c2StellarCD
++	}, c2BenevolenceKey+"-reaction")
++
++	mDmg := make([]float64, attributes.EndStatType)
++	mDmg[attributes.DmgP] = c2GloryDmg
++	c.AddAttackMod(character.AttackMod{
++		Base: modifier.NewBase(c2GloryKey, -1),
++		Amount: func(atk *info.AttackEvent, _ info.Target) []float64 {
++			if !c.StatusIsActive(c2GloryKey) {
++				return nil
++			}
++			if atk.Info.AttackTag.IsStellarDirect() {
++				return nil
++			}
++			if atk.Info.AttackTag == attacks.AttackTagNormal || isGloryAbil(atk.Info.Abil) {
++				return mDmg
++			}
++			return nil
++		},
++	})
++	c.AddReactBonusMod(character.ReactBonusMod{
++		Base: modifier.NewBase(c2GloryKey+"-stellar", -1),
++		Amount: func(ai info.AttackInfo) float64 {
++			if !c.StatusIsActive(c2GloryKey) {
++				return 0
++			}
++			if !ai.AttackTag.IsStellarDirect() || !isGloryAbil(ai.Abil) {
++				return 0
++			}
++			return c2GloryDmg
++		},
++	})
++}
++
++func (c *char) c2OnBenevolence() {
++	if c.Base.Cons < 2 {
++		return
++	}
++	c.AddStatus(c2BenevolenceKey, c2BenevolenceDur, true)
++}
++
++func (c *char) c2OnGlory() {
++	if c.Base.Cons < 2 {
++		return
++	}
++	c.AddStatus(c2GloryKey, c2GloryDur, true)
++}
++
++// C6 (simplified): the next tapped Skill (once per 15s) also triggers a stage-3 Annihilation
++// hit dealing 200% ATK as Stellar-Conduct DMG (300% as Stellar Swirl).
++func (c *char) c6OnBenevolence() {
++	if c.Base.Cons < 6 {
++		return
++	}
++	if c.StatusIsActive(c6ICDKey) {
++		return
++	}
++	c.AddStatus(c6ICDKey, c6ICD, true)
++	ai := c.stellarAI(abilAnnihilationC, c.stellarStateOrParty(), c6MultConduct, c6MultSwirl)
++	c.Core.QueueAttack(ai, combat.NewCircleHitOnTarget(c.Core.Combat.PrimaryTarget(), nil, 7), 0, 20)
++}
+diff --git a/internal/characters/tsaritsa/skill.go b/internal/characters/tsaritsa/skill.go
+new file mode 100644
+index 0000000..53c15dd
+--- /dev/null
++++ b/internal/characters/tsaritsa/skill.go
+@@ -0,0 +1,189 @@
++package tsaritsa
++
++import (
++	"github.com/genshinsim/gcsim/internal/frames"
++	"github.com/genshinsim/gcsim/pkg/core/action"
++	"github.com/genshinsim/gcsim/pkg/core/attacks"
++	"github.com/genshinsim/gcsim/pkg/core/attributes"
++	"github.com/genshinsim/gcsim/pkg/core/combat"
++	"github.com/genshinsim/gcsim/pkg/core/info"
++)
++
++var (
++	skillFrames     []int
++	skillHoldFrames []int
++)
++
++const (
++	skillHitmark     = 23
++	skillHoldHitmark = 35
++	skillCD          = 15 * 60
++
++	crownKey      = "tsaritsa-azure-star-crown"
++	crownDur      = 20 * 60
++	crownInterval = 2 * 60
++	crownFirstHit = 2 * 60
++
++	gloryKey = "tsaritsa-glory"
++	gloryDur = 15 * 60
++
++	particleICDKey = "tsaritsa-particle-icd"
++	// Energy particle count is unknown in the leak: assume 4 Cryo particles per skill cast.
++	particleCount = 4
++)
++
++func init() {
++	// guessed frames (Benevolence: shaped like Odette's tap skill)
++	skillFrames = frames.InitAbilSlice(42)
++	skillFrames[action.ActionAttack] = 41
++	skillFrames[action.ActionBurst] = 41
++	skillFrames[action.ActionDash] = 40
++	skillFrames[action.ActionSwap] = 40
++
++	// guessed frames (Glory: a slightly longer hold animation)
++	skillHoldFrames = frames.InitAbilSlice(55)
++	skillHoldFrames[action.ActionAttack] = 50
++	skillHoldFrames[action.ActionBurst] = 50
++	skillHoldFrames[action.ActionDash] = 48
++	skillHoldFrames[action.ActionSwap] = 48
++}
++
++// Skill: tap = Benevolence (sub-DPS), hold = Glory (main-DPS). `tsaritsa skill[hold=1];`
++func (c *char) Skill(p map[string]int) (action.Info, error) {
++	if p["hold"] > 0 {
++		return c.skillGlory()
++	}
++	return c.skillBenevolence()
++}
++
++// Benevolence: initial AoE Cryo DMG and summons the Azure Star Crown for 20s, which deals 2
++// instances of Cryo DMG every 2s. Inside a Radiance state the second instance deals Stellar DMG
++// (Stellar-Conduct or Stellar Swirl) instead.
++func (c *char) skillBenevolence() (action.Info, error) {
++	ai := info.AttackInfo{
++		ActorIndex: c.Index(),
++		Abil:       "Benevolence",
++		AttackTag:  attacks.AttackTagElementalArt,
++		ICDTag:     attacks.ICDTagNone,
++		ICDGroup:   attacks.ICDGroupDefault,
++		StrikeType: attacks.StrikeTypeDefault,
++		Element:    attributes.Cryo,
++		Durability: 25,
++		Mult:       skillTap[c.TalentLvlSkill()],
++	}
++	ap := combat.NewCircleHitOnTarget(c.Core.Combat.Player(), nil, 5)
++	c.Core.QueueAttack(ai, ap, skillHitmark, skillHitmark, c.particleCB)
++
++	c.QueueCharTask(func() {
++		// switching to Benevolence ends Glory
++		c.DeleteStatus(gloryKey)
++
++		src := c.Core.F
++		c.crownSrc = src
++		c.AddStatus(crownKey, crownDur, false)
++		c.Core.Tasks.Add(func() { c.crownTick(src) }, crownFirstHit)
++
++		c.a1OnSkill(false)
++		c.c2OnBenevolence()
++		c.c6OnBenevolence()
++	}, skillHitmark)
++
++	c.SetCDWithDelay(action.ActionSkill, skillCD, 14)
++
++	return action.Info{
++		Frames:          frames.NewAbilFunc(skillFrames),
++		AnimationLength: skillFrames[action.InvalidAction],
++		CanQueueAfter:   skillFrames[action.ActionSwap],
++		State:           action.SkillState,
++	}, nil
++}
++
++func (c *char) crownTick(src int) {
++	if c.crownSrc != src {
++		return
++	}
++	if !c.StatusIsActive(crownKey) {
++		return
++	}
++
++	ai := info.AttackInfo{
++		ActorIndex: c.Index(),
++		Abil:       "Azure Star Crown",
++		AttackTag:  attacks.AttackTagElementalArt,
++		ICDTag:     attacks.ICDTagElementalArt,
++		ICDGroup:   attacks.ICDGroupDefault,
++		StrikeType: attacks.StrikeTypeDefault,
++		Element:    attributes.Cryo,
++		Durability: 25,
++		Mult:       crown[c.TalentLvlSkill()],
++	}
++	ap := combat.NewCircleHitOnTarget(c.Core.Combat.PrimaryTarget(), nil, 3)
++	c.Core.QueueAttack(ai, ap, 0, 0)
++
++	// second instance: Stellar inside a Radiance state, otherwise Cryo
++	c.Core.Tasks.Add(func() {
++		if typ := c.stellarState(); typ != stellarNone {
++			sai := c.stellarAI("Azure Star Crown", typ, crownSSC[c.TalentLvlSkill()], crownSSw[c.TalentLvlSkill()])
++			c.Core.QueueAttack(sai, ap, 0, 0)
++			return
++		}
++		c.Core.QueueAttack(ai, ap, 0, 0)
++	}, 15)
++
++	// Benevolence burst: one extra Stellar hit every 2s
++	if c.StatusIsActive(burstBenevolenceKey) {
++		c.Core.Tasks.Add(func() {
++			sai := c.stellarAI("Azure Star Crown (Burst)", c.stellarStateOrParty(),
++				burstCrownSSC[c.TalentLvlBurst()], burstCrownSSw[c.TalentLvlBurst()])
++			c.Core.QueueAttack(sai, ap, 0, 0)
++		}, 25)
++	}
++
++	c.Core.Tasks.Add(func() { c.crownTick(src) }, crownInterval)
++}
++
++// Glory: initial AoE Cryo DMG. For 15s her normal attacks become a 5-hit Cryo spear chain that
++// can't be infused or overridden, and charged attacks are disabled.
++func (c *char) skillGlory() (action.Info, error) {
++	ai := info.AttackInfo{
++		ActorIndex: c.Index(),
++		Abil:       "Glory",
++		AttackTag:  attacks.AttackTagElementalArtHold,
++		ICDTag:     attacks.ICDTagNone,
++		ICDGroup:   attacks.ICDGroupDefault,
++		StrikeType: attacks.StrikeTypeDefault,
++		Element:    attributes.Cryo,
++		Durability: 25,
++		Mult:       skillHold[c.TalentLvlSkill()],
++	}
++	ap := combat.NewCircleHitOnTarget(c.Core.Combat.Player(), nil, 5)
++	c.Core.QueueAttack(ai, ap, skillHoldHitmark, skillHoldHitmark, c.particleCB)
++
++	c.QueueCharTask(func() {
++		c.AddStatus(gloryKey, gloryDur, true)
++		c.ResetNormalCounter()
++		c.a1OnSkill(true)
++		c.c1OnGlory()
++		c.c2OnGlory()
++	}, skillHoldHitmark)
++
++	c.SetCDWithDelay(action.ActionSkill, skillCD, skillHoldHitmark-5)
++
++	return action.Info{
++		Frames:          frames.NewAbilFunc(skillHoldFrames),
++		AnimationLength: skillHoldFrames[action.InvalidAction],
++		CanQueueAfter:   skillHoldFrames[action.ActionSwap],
++		State:           action.SkillState,
++	}, nil
++}
++
++func (c *char) particleCB(a info.AttackCB) {
++	if a.Target.Type() != info.TargettableEnemy {
++		return
++	}
++	if c.StatusIsActive(particleICDKey) {
++		return
++	}
++	c.AddStatus(particleICDKey, 0.5*60, true)
++	c.Core.QueueParticle(c.Base.Key.String(), particleCount, attributes.Cryo, c.ParticleDelay)
++}
+diff --git a/internal/characters/tsaritsa/stellar.go b/internal/characters/tsaritsa/stellar.go
+new file mode 100644
+index 0000000..6c35b0c
+--- /dev/null
++++ b/internal/characters/tsaritsa/stellar.go
+@@ -0,0 +1,121 @@
++package tsaritsa
++
++import (
++	"github.com/genshinsim/gcsim/pkg/core/attacks"
++	"github.com/genshinsim/gcsim/pkg/core/attributes"
++	"github.com/genshinsim/gcsim/pkg/core/event"
++	"github.com/genshinsim/gcsim/pkg/core/glog"
++	"github.com/genshinsim/gcsim/pkg/core/info"
++	"github.com/genshinsim/gcsim/pkg/reactable"
++)
++
++const (
++	stellarBonusKey    = "tsaritsa-stellar-bonus"
++	stellarConductText = " (Stellar-Conduct)"
++	stellarSwirlText   = " (Stellar Swirl)"
++)
++
++type stellarType int
++
++const (
++	stellarNone stellarType = iota
++	stellarConduct
++	stellarSwirl
++)
++
++// stellarState returns the Radiance state Tsaritsa is in, using the same convention as the
++// other Snezhnaya Stellar characters in gcsim (Odette, Qiqi):
++//   - inside a Polestar Field -> Stellar-Conduct
++//   - for 8s after a party member triggers Stellar Swirl -> Stellar Swirl
++//
++// If both apply, the party composition decides (Electro teammate -> Conduct, Anemo -> Swirl).
++func (c *char) stellarState() stellarType {
++	pol := c.StatusIsActive(reactable.PolestarFieldKey)
++	ssw := c.StatusIsActive(reactable.RadianceSwirlKey)
++	switch {
++	case pol && ssw:
++		return c.partyStellar
++	case pol:
++		return stellarConduct
++	case ssw:
++		return stellarSwirl
++	}
++	return stellarNone
++}
++
++// stellarStateOrParty is used for hits that are always Stellar DMG (burst pieces): outside of a
++// Radiance state the party composition decides the Stellar type.
++func (c *char) stellarStateOrParty() stellarType {
++	if s := c.stellarState(); s != stellarNone {
++		return s
++	}
++	return c.partyStellar
++}
++
++// stellarAI builds a direct Stellar attack (Cryo, ignores DEF, no aura application) following
++// the pattern used by Odette.
++func (c *char) stellarAI(abil string, typ stellarType, mc, mw float64) info.AttackInfo {
++	ai := info.AttackInfo{
++		ActorIndex:       c.Index(),
++		ICDTag:           attacks.ICDTagNone,
++		ICDGroup:         attacks.ICDGroupDefault,
++		StrikeType:       attacks.StrikeTypeDefault,
++		Element:          attributes.Cryo,
++		IgnoreDefPercent: 1,
++	}
++	if typ == stellarSwirl {
++		ai.Abil = abil + stellarSwirlText
++		ai.AttackTag = attacks.AttackTagDirectStellarSwirl
++		ai.Mult = mw
++	} else {
++		ai.Abil = abil + stellarConductText
++		ai.AttackTag = attacks.AttackTagDirectStellarConduct
++		ai.Mult = mc
++	}
++	return ai
++}
++
++func isStellarTag(t attacks.AttackTag) bool {
++	switch t {
++	case attacks.AttackTagDirectStellarConduct,
++		attacks.AttackTagDirectStellarSwirl,
++		attacks.AttackTagReactionStellarSwirl:
++		return true
++	}
++	return false
++}
++
++// Passive: while Tsaritsa is in the party, Superconduct and Cryo Swirl become Stellar-Conduct and
++// Stellar Swirl (same enabler flags Odette uses). The Base DMG of Stellar reactions dealt by the
++// party is increased by 0.7% per 100 of Tsaritsa's ATK, max 14%.
++func (c *char) stellarInit() {
++	c.Core.Flags.Custom[reactable.StellarConductEnableKey] = 1
++	c.Core.Flags.Custom[reactable.StellarSwirlEnableKey] = 1
++
++	c.Core.Events.Subscribe(event.OnEnemyHit, func(args ...any) {
++		atk := args[1].(*info.AttackEvent)
++		switch atk.Info.AttackTag {
++		case attacks.AttackTagDirectStellarConduct:
++		case attacks.AttackTagDirectStellarSwirl:
++		default:
++			return
++		}
++		bonus := min(c.TotalAtk()/100.0*0.007, 0.14)
++		if c.Core.Flags.LogDebug {
++			c.Core.Log.NewEvent("tsaritsa adding stellar base damage", glog.LogCharacterEvent, c.Index()).Write("bonus", bonus)
++		}
++		atk.Info.BaseDmgBonus += bonus
++	}, stellarBonusKey)
++
++	c.Core.Events.Subscribe(event.OnSpecialReactionAttack, func(args ...any) {
++		atk := args[1].(*info.AttackEvent)
++		if atk.Info.AttackTag != attacks.AttackTagReactionStellarSwirl {
++			return
++		}
++		bonus := min(c.TotalAtk()/100.0*0.007, 0.14)
++		if c.Core.Flags.LogDebug {
++			c.Core.Log.NewEvent("tsaritsa adding stellar base damage", glog.LogCharacterEvent, c.Index()).Write("bonus", bonus)
++		}
++		atk.Info.BaseDmgBonus += bonus
++	}, stellarBonusKey+"-reaction")
++}
+diff --git a/internal/characters/tsaritsa/tsaritsa.go b/internal/characters/tsaritsa/tsaritsa.go
+new file mode 100644
+index 0000000..9627bee
+--- /dev/null
++++ b/internal/characters/tsaritsa/tsaritsa.go
+@@ -0,0 +1,84 @@
++// Package tsaritsa implements Tsaritsa (Anastasya), 5* Cryo bow user.
++//
++// LOCAL / UNOFFICIAL: based on the version 7.3 beta V5 leak (Insider Gaming). All numbers and
++// mechanics are provisional. Base stats are NOT published: the catalog entry uses Ganyu's base
++// stat curves (5* Cryo bow, CRIT DMG ascension) as a placeholder.
++//
++// Simplifications:
++//   - Sealing (Glory burst seals the party so it can't swap; party Stellar DMG and her NAs
++//     shorten the seal) is NOT modelled: swaps are never blocked. The burst timers simply run
++//     their full duration and Triumph / Annihilation fire when they end.
++//   - Energy particles are unknown: assumed 4 Cryo particles per skill cast.
++//   - Frames are guesses: bow NAs/aimed shots copy Ganyu's shape, the Glory spear chain copies
++//     Shenhe's (polearm) 5-hit shape.
++package tsaritsa
++
++import (
++	tmpl "github.com/genshinsim/gcsim/internal/template/character"
++	"github.com/genshinsim/gcsim/pkg/core"
++	"github.com/genshinsim/gcsim/pkg/core/attributes"
++	"github.com/genshinsim/gcsim/pkg/core/info"
++	"github.com/genshinsim/gcsim/pkg/core/player/character"
++)
++
++type char struct {
++	*tmpl.Character
++
++	crownSrc int
++	burstSrc int
++	// stellar type used when no Radiance state decides it (Electro teammate -> Conduct,
++	// otherwise Anemo teammate -> Swirl, otherwise Conduct)
++	partyStellar stellarType
++}
++
++func NewChar(s *core.Core, w *character.CharWrapper, _ info.CharacterProfile) error {
++	c := char{}
++	c.Character = tmpl.NewWithWrapper(s, w)
++
++	c.EnergyMax = 50
++	c.NormalHitNum = normalHitNum
++	c.SkillCon = 3
++	c.BurstCon = 5
++
++	w.Character = &c
++
++	return nil
++}
++
++func (c *char) Init() error {
++	c.partyStellar = stellarConduct
++	hasElectro, hasAnemo := false, false
++	for _, x := range c.Core.Player.Chars() {
++		if x.Index() == c.Index() {
++			continue
++		}
++		switch x.Base.Element {
++		case attributes.Electro:
++			hasElectro = true
++		case attributes.Anemo:
++			hasAnemo = true
++		}
++	}
++	if !hasElectro && hasAnemo {
++		c.partyStellar = stellarSwirl
++	}
++
++	c.stellarInit()
++	c.burstInit()
++	c.a4Init()
++	c.c2Init()
++	return nil
++}
++
++func (c *char) Condition(fields []string) (any, error) {
++	switch fields[0] {
++	case "glory":
++		return c.StatusIsActive(gloryKey), nil
++	case "crown":
++		return c.StatusIsActive(crownKey), nil
++	case "stellar":
++		return int(c.stellarState()), nil
++	default:
++		return c.Character.Condition(fields)
++	}
++}
+diff --git a/internal/characters/tsaritsa/zz_tsaritsa.dm.go b/internal/characters/tsaritsa/zz_tsaritsa.dm.go
+new file mode 100644
+index 0000000..5ad3742
+--- /dev/null
++++ b/internal/characters/tsaritsa/zz_tsaritsa.dm.go
+@@ -0,0 +1,107 @@
++// Hand-written (not generated by "pipeline"): Tsaritsa is not in the game data yet.
++//
++// All multipliers below come from the version 7.3 beta V5 leak (Insider Gaming) at talent
++// level 10 and are PROVISIONAL. The other talent levels are extrapolated from the level 10
++// value using the standard Genshin talent scaling ratios (normal attack ratio for the bow
++// attack talent, the usual 1.0 ... 2.375 ratio for skill/burst). Everything scales with ATK.
++
++package tsaritsa
++
++import (
++	"fmt"
++	"slices"
++
++	"github.com/genshinsim/gcsim/pkg/core"
++	"github.com/genshinsim/gcsim/pkg/core/action"
++	"github.com/genshinsim/gcsim/pkg/core/keys"
++	"github.com/genshinsim/gcsim/pkg/gcs/validation"
++)
++
++func init() {
++	core.RegisterCharFunc(keys.Tsaritsa, NewChar)
++	paramsFor := map[action.Action][]string{
++		action.ActionAttack: {"travel"},
++		action.ActionAim:    {"hold", "travel", "weakspot"},
++		action.ActionSkill:  {"hold"},
++	}
++	validation.RegisterCharParamValidationFunc(keys.Tsaritsa, func(a action.Action, keys []string) error {
++		valid, ok := paramsFor[a]
++		if !ok {
++			return nil
++		}
++		for _, v := range keys {
++			if !slices.Contains(valid, v) {
++				return fmt.Errorf("key %v is invalid for action %v", v, a)
++			}
++		}
++		return nil
++	})
++}
++
++// talent scaling ratios relative to level 1 (index 0 = lv1 ... index 14 = lv15)
++var (
++	naScaling   = []float64{1, 1.0814, 1.1628, 1.2791, 1.3605, 1.4535, 1.5814, 1.7093, 1.8372, 1.9767, 2.1366, 2.3246, 2.5126, 2.7006, 2.9057}
++	abilScaling = []float64{1, 1.075, 1.15, 1.25, 1.325, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0, 2.125, 2.25, 2.375}
++)
++
++// lv10 builds a 15 level talent table from the talent level 10 value
++func lv10(v float64, scaling []float64) []float64 {
++	out := make([]float64, len(scaling))
++	for i, s := range scaling {
++		out[i] = v * s / scaling[9]
++	}
++	return out
++}
++
++func na(v float64) []float64   { return lv10(v, naScaling) }
++func abil(v float64) []float64 { return lv10(v, abilScaling) }
++
++var (
++	// Normal Attack (bow, Physical). attack[hit][arrow][talent lvl]
++	attack = [][][]float64{
++		{na(0.783)},
++		{na(0.797)},
++		{na(0.499), na(0.499)},
++		{na(0.362), na(0.362), na(0.362)},
++		{na(1.299)},
++	}
++	aim     = na(0.867) // Aimed Shot (Physical)
++	fullaim = na(2.232) // Fully-Charged Aimed Shot (Cryo)
++	// Plunge 112.3% / Low 224.6% / High 280.6% are known but plunges are not implemented
++	// (same as most bow users in gcsim).
++
++	// Elemental Skill
++	skillTap  = abil(2.128) // Benevolence initial
++	crown     = abil(1.152) // Azure Star Crown, per instance (2 instances every 2s)
++	crownSSC  = abil(0.6048)
++	crownSSw  = abil(0.9072)
++	skillHold = abil(2.837) // Glory initial
++
++	// Glory 5-hit Cryo spear chain. glory[hit][instance][talent lvl]
++	glory = [][][]float64{
++		{abil(1.129)},
++		{abil(0.591), abil(0.591)},
++		{abil(1.435)},
++		{abil(0.530), abil(0.530), abil(0.530)},
++		{abil(0.638), abil(0.638), abil(0.638)},
++	}
++	// Stellar replacement of the final instance of each Glory hit (inside Radiance)
++	glorySSC = [][]float64{abil(0.780), abil(0.817), abil(0.992), abil(1.134), abil(1.384)}
++	glorySSw = [][]float64{abil(1.170), abil(1.226), abil(1.488), abil(1.701), abil(2.076)}
++
++	// Elemental Burst
++	burstTap       = abil(3.607) // Benevolence initial Cryo AoE
++	burstCrownSSC  = abil(0.202) // extra Crown Stellar hit every 2s during burst
++	burstCrownSSw  = abil(0.302)
++	triumphSSC     = abil(4.008)
++	triumphSSw     = abil(6.012)
++	gloryBurstSSC  = abil(5.611)
++	gloryBurstSSw  = abil(8.417)
++	annihilation1  = abil(0.481) // x5 Cryo
++	annihilation1C = abil(1.202)
++	annihilation1W = abil(1.804)
++	annihilation2C = abil(2.004)
++	annihilation2W = abil(3.006)
++	annihilation3C = abil(2.806)
++	annihilation3W = abil(4.208)
++)
+diff --git a/internal/services/assets/character.dm.go b/internal/services/assets/character.dm.go
+index 05084b9..2c0f736 100644
+--- a/internal/services/assets/character.dm.go
++++ b/internal/services/assets/character.dm.go
+@@ -34,6 +34,7 @@ var avatarMap = map[string]string{
+ 	"columbina":         "UI_AvatarIcon_Columbina",
+ 	"cyno":              "UI_AvatarIcon_Cyno",
+ 	"dahlia":            "UI_AvatarIcon_Dahlia",
++	"danica":            "UI_AvatarIcon_Eula",
+ 	"dehya":             "UI_AvatarIcon_Dehya",
+ 	"diluc":             "UI_AvatarIcon_Diluc",
+ 	"diona":             "UI_AvatarIcon_Diona",
+@@ -111,6 +112,7 @@ var avatarMap = map[string]string{
+ 	"tartaglia":         "UI_AvatarIcon_Tartaglia",
+ 	"thoma":             "UI_AvatarIcon_Tohma",
+ 	"tighnari":          "UI_AvatarIcon_Tighnari",
++	"tsaritsa":          "UI_AvatarIcon_Ganyu",
+ 	"varesa":            "UI_AvatarIcon_Varesa",
+ 	"varka":             "UI_AvatarIcon_Varka",
+ 	"venti":             "UI_AvatarIcon_Venti",
+diff --git a/pkg/catalog/artifact.dm.go b/pkg/catalog/artifact.dm.go
+index f8ed862..d71d07b 100644
+--- a/pkg/catalog/artifact.dm.go
++++ b/pkg/catalog/artifact.dm.go
+@@ -188,6 +188,13 @@ var ArtifactMap = map[keys.Set]*model.ArtifactData{
+ 			Circlet: "UI_RelicIcon_15020_3",
+ 		},
+ 	},
++	// LOCAL / UNOFFICIAL: Epochal Advent is not in the game data yet (no set id / icons).
++	keys.EpochalAdvent: {
++		SetId:      0,
++		TextMapId:  0,
++		Key:        "epochaladvent",
++		ImageNames: &model.ArtifactImageData{},
++	},
+ 	keys.FinaleOfTheDeepGalleries: {
+ 		SetId:     15040,
+ 		TextMapId: 2177723555,
+diff --git a/pkg/catalog/character.dm.go b/pkg/catalog/character.dm.go
+index 82e2c91..51881f4 100644
+--- a/pkg/catalog/character.dm.go
++++ b/pkg/catalog/character.dm.go
+@@ -4720,6 +4720,161 @@ var CharacterMap = map[keys.Char]*model.AvatarData{
+ 			BurstEnergyCost: 60.0,
+ 		},
+ 	},
++	// NOTE (local, unofficial): Danica's base stats are not published yet. This entry copies
++	// Eula's (5* claymore) base stats and curves, with the CRIT DMG ascension stat swapped for
++	// ATK% (same 0.75 ratio as 5* ATK% vs CRIT DMG ascension: 28.8% total at Lv90).
++	keys.Danica: {
++		Id:          10000998,
++		SubId:       99801,
++		Key:         "danica",
++		Rarity:      model.QualityType_QUALITY_ORANGE,
++		Body:        model.BodyType_BODY_LADY,
++		Region:      model.AssocType_ASSOC_TYPE_SNEZHNAYA_STAR,
++		Element:     model.ElementType_Electric,
++		WeaponClass: model.WeaponType_WEAPON_CLAYMORE,
++		IconName:    "UI_AvatarIcon_Eula",
++		Stats: &model.AvatarStatsData{
++			BaseHp:   1029.5856,
++			BaseAtk:  26.6266,
++			BaseDef:  58.45391,
++			HpCurve:  model.GrowCurveType_GROW_CURVE_HP_S5,
++			AtkCurve: model.GrowCurveType_GROW_CURVE_ATTACK_S5,
++			DefCruve: model.GrowCurveType_GROW_CURVE_HP_S5,
++			PromoData: []*model.PromotionData{
++				{
++					MaxLevel: 20,
++				},
++				{
++					MaxLevel: 40,
++					AddProps: []*model.PromotionAddProp{
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_HP,
++							Value:    882.77655,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_DEFENSE,
++							Value:    50.1201,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_ATTACK,
++							Value:    22.828234,
++						},
++					},
++				},
++				{
++					MaxLevel: 50,
++					AddProps: []*model.PromotionAddProp{
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_HP,
++							Value:    1510.0126,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_DEFENSE,
++							Value:    85.73175,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_ATTACK,
++							Value:    39.048294,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_ATTACK_PERCENT,
++							Value:    0.072,
++						},
++					},
++				},
++				{
++					MaxLevel: 60,
++					AddProps: []*model.PromotionAddProp{
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_HP,
++							Value:    2346.3271,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_DEFENSE,
++							Value:    133.21394,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_ATTACK,
++							Value:    60.67504,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_ATTACK_PERCENT,
++							Value:    0.144,
++						},
++					},
++				},
++				{
++					MaxLevel: 70,
++					AddProps: []*model.PromotionAddProp{
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_HP,
++							Value:    2973.5632,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_DEFENSE,
++							Value:    168.8256,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_ATTACK,
++							Value:    76.8951,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_ATTACK_PERCENT,
++							Value:    0.144,
++						},
++					},
++				},
++				{
++					MaxLevel: 80,
++					AddProps: []*model.PromotionAddProp{
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_HP,
++							Value:    3600.799,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_DEFENSE,
++							Value:    204.43726,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_ATTACK,
++							Value:    93.115166,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_ATTACK_PERCENT,
++							Value:    0.216,
++						},
++					},
++				},
++				{
++					MaxLevel: 90,
++					AddProps: []*model.PromotionAddProp{
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_HP,
++							Value:    4228.035,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_DEFENSE,
++							Value:    240.0489,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_ATTACK,
++							Value:    109.33523,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_ATTACK_PERCENT,
++							Value:    0.288,
++						},
++					},
++				},
++			},
++		},
++		SkillDetails: &model.AvatarSkillsData{
++			Skill:           0,
++			Burst:           0,
++			Attack:          0,
++			BurstEnergyCost: 60.0,
++		},
++	},
+ 	keys.Dehya: {
+ 		Id:          10000079,
+ 		SubId:       7901,
+@@ -16423,6 +16578,160 @@ var CharacterMap = map[keys.Char]*model.AvatarData{
+ 			BurstEnergyCost: 40.0,
+ 		},
+ 	},
++	// NOTE (local, unofficial): Tsaritsa's base stats are not published yet. This entry is a
++	// copy of Ganyu's (5* Cryo bow, CRIT DMG ascension) base stats and curves, used as a placeholder.
++	keys.Tsaritsa: {
++		Id:          10000999,
++		SubId:       99901,
++		Key:         "tsaritsa",
++		Rarity:      model.QualityType_QUALITY_ORANGE,
++		Body:        model.BodyType_BODY_LADY,
++		Region:      model.AssocType_ASSOC_TYPE_SNEZHNAYA_STAR,
++		Element:     model.ElementType_Ice,
++		WeaponClass: model.WeaponType_WEAPON_BOW,
++		IconName:    "UI_AvatarIcon_Ganyu",
++		Stats: &model.AvatarStatsData{
++			BaseHp:   762.656,
++			BaseAtk:  26.068,
++			BaseDef:  49.0606,
++			HpCurve:  model.GrowCurveType_GROW_CURVE_HP_S5,
++			AtkCurve: model.GrowCurveType_GROW_CURVE_ATTACK_S5,
++			DefCruve: model.GrowCurveType_GROW_CURVE_HP_S5,
++			PromoData: []*model.PromotionData{
++				{
++					MaxLevel: 20,
++				},
++				{
++					MaxLevel: 40,
++					AddProps: []*model.PromotionAddProp{
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_HP,
++							Value:    653.90857,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_DEFENSE,
++							Value:    42.066,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_ATTACK,
++							Value:    22.34932,
++						},
++					},
++				},
++				{
++					MaxLevel: 50,
++					AddProps: []*model.PromotionAddProp{
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_HP,
++							Value:    1118.5278,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_DEFENSE,
++							Value:    71.955,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_ATTACK,
++							Value:    38.2291,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_CRITICAL_HURT,
++							Value:    0.096,
++						},
++					},
++				},
++				{
++					MaxLevel: 60,
++					AddProps: []*model.PromotionAddProp{
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_HP,
++							Value:    1738.0201,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_DEFENSE,
++							Value:    111.807,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_ATTACK,
++							Value:    59.40214,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_CRITICAL_HURT,
++							Value:    0.192,
++						},
++					},
++				},
++				{
++					MaxLevel: 70,
++					AddProps: []*model.PromotionAddProp{
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_HP,
++							Value:    2202.6394,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_DEFENSE,
++							Value:    141.696,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_ATTACK,
++							Value:    75.28192,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_CRITICAL_HURT,
++							Value:    0.192,
++						},
++					},
++				},
++				{
++					MaxLevel: 80,
++					AddProps: []*model.PromotionAddProp{
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_HP,
++							Value:    2667.2585,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_DEFENSE,
++							Value:    171.585,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_ATTACK,
++							Value:    91.1617,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_CRITICAL_HURT,
++							Value:    0.288,
++						},
++					},
++				},
++				{
++					MaxLevel: 90,
++					AddProps: []*model.PromotionAddProp{
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_HP,
++							Value:    3131.878,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_DEFENSE,
++							Value:    201.474,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_BASE_ATTACK,
++							Value:    107.04148,
++						},
++						{
++							PropType: model.FightPropType_FIGHT_PROP_CRITICAL_HURT,
++							Value:    0.384,
++						},
++					},
++				},
++			},
++		},
++		SkillDetails: &model.AvatarSkillsData{
++			Skill:           0,
++			Burst:           0,
++			Attack:          0,
++			BurstEnergyCost: 50.0,
++		},
++	},
+ 	keys.Varesa: {
+ 		Id:          10000111,
+ 		SubId:       11101,
+diff --git a/pkg/core/keys/artifact.dm.go b/pkg/core/keys/artifact.dm.go
+index 07210d2..946bd62 100644
+--- a/pkg/core/keys/artifact.dm.go
++++ b/pkg/core/keys/artifact.dm.go
+@@ -58,6 +58,7 @@ const (
+ 	DisenchantmentInDeepShadow                    // disenchantmentindeepshadow
+ 	EchoesOfAnOffering                            // echoesofanoffering
+ 	EmblemOfSeveredFate                           // emblemofseveredfate
++	EpochalAdvent                                 // epochaladvent
+ 	FinaleOfTheDeepGalleries                      // finaleofthedeepgalleries
+ 	FlowerOfParadiseLost                          // flowerofparadiselost
+ 	FragmentOfHarmonicWhimsy                      // fragmentofharmonicwhimsy
+@@ -118,6 +119,7 @@ var _SetNames = [...]string{
+ 	"disenchantmentindeepshadow",
+ 	"echoesofanoffering",
+ 	"emblemofseveredfate",
++	"epochaladvent",
+ 	"finaleofthedeepgalleries",
+ 	"flowerofparadiselost",
+ 	"fragmentofharmonicwhimsy",
+@@ -178,6 +180,7 @@ var _SetValues = [...]Set{
+ 	DisenchantmentInDeepShadow,
+ 	EchoesOfAnOffering,
+ 	EmblemOfSeveredFate,
++	EpochalAdvent,
+ 	FinaleOfTheDeepGalleries,
+ 	FlowerOfParadiseLost,
+ 	FragmentOfHarmonicWhimsy,
+diff --git a/pkg/core/keys/character.dm.go b/pkg/core/keys/character.dm.go
+index af68a9f..af60316 100644
+--- a/pkg/core/keys/character.dm.go
++++ b/pkg/core/keys/character.dm.go
+@@ -74,6 +74,7 @@ const (
+ 	Columbina                     // columbina
+ 	Cyno                          // cyno
+ 	Dahlia                        // dahlia
++	Danica                        // danica
+ 	Dehya                         // dehya
+ 	Diluc                         // diluc
+ 	Diona                         // diona
+@@ -151,6 +152,7 @@ const (
+ 	Tartaglia                     // tartaglia
+ 	Thoma                         // thoma
+ 	Tighnari                      // tighnari
++	Tsaritsa                      // tsaritsa
+ 	Varesa                        // varesa
+ 	Varka                         // varka
+ 	Venti                         // venti
+@@ -207,6 +209,7 @@ var _CharNames = [...]string{
+ 	"columbina",
+ 	"cyno",
+ 	"dahlia",
++	"danica",
+ 	"dehya",
+ 	"diluc",
+ 	"diona",
+@@ -284,6 +287,7 @@ var _CharNames = [...]string{
+ 	"tartaglia",
+ 	"thoma",
+ 	"tighnari",
++	"tsaritsa",
+ 	"varesa",
+ 	"varka",
+ 	"venti",
+@@ -340,6 +344,7 @@ var _CharValues = [...]Char{
+ 	Columbina,
+ 	Cyno,
+ 	Dahlia,
++	Danica,
+ 	Dehya,
+ 	Diluc,
+ 	Diona,
+@@ -417,6 +422,7 @@ var _CharValues = [...]Char{
+ 	Tartaglia,
+ 	Thoma,
+ 	Tighnari,
++	Tsaritsa,
+ 	Varesa,
+ 	Varka,
+ 	Venti,
+diff --git a/pkg/core/player/shield/shield.go b/pkg/core/player/shield/shield.go
+index da348fb..176448f 100644
+--- a/pkg/core/player/shield/shield.go
++++ b/pkg/core/player/shield/shield.go
+@@ -33,6 +33,7 @@ const (
+ 	IneffaSkill
+ 	ColumbinaC1
+ 	NicoleSkill
++	DanicaSkill
+ 	EndType
+ )
+ 
+diff --git a/pkg/shortcut/artifact.dm.go b/pkg/shortcut/artifact.dm.go
+index 3958da2..6609401 100644
+--- a/pkg/shortcut/artifact.dm.go
++++ b/pkg/shortcut/artifact.dm.go
+@@ -48,6 +48,9 @@ var SetNameToKey = map[string]keys.Set{
+ 	"emblem":                             keys.EmblemOfSeveredFate,
+ 	"eosf":                               keys.EmblemOfSeveredFate,
+ 	"esf":                                keys.EmblemOfSeveredFate,
++	"epochaladvent":                      keys.EpochalAdvent,
++	"epochal":                            keys.EpochalAdvent,
++	"ea":                                 keys.EpochalAdvent,
+ 	"finaleofthedeepgalleries":           keys.FinaleOfTheDeepGalleries,
+ 	"deepgalleries":                      keys.FinaleOfTheDeepGalleries,
+ 	"flowerofparadiselost":               keys.FlowerOfParadiseLost,
+diff --git a/pkg/shortcut/character.dm.go b/pkg/shortcut/character.dm.go
+index ee282ac..3f565ff 100644
+--- a/pkg/shortcut/character.dm.go
++++ b/pkg/shortcut/character.dm.go
+@@ -46,6 +46,7 @@ var CharNameToKey = map[string]keys.Char{
+ 	"bina":                    keys.Columbina,
+ 	"cyno":                    keys.Cyno,
+ 	"dahlia":                  keys.Dahlia,
++	"danica":                  keys.Danica,
+ 	"dehya":                   keys.Dehya,
+ 	"diluc":                   keys.Diluc,
+ 	"diona":                   keys.Diona,
+@@ -161,6 +162,8 @@ var CharNameToKey = map[string]keys.Char{
+ 	"childe":            keys.Tartaglia,
+ 	"thoma":             keys.Thoma,
+ 	"tighnari":          keys.Tighnari,
++	"tsaritsa":          keys.Tsaritsa,
++	"anastasya":         keys.Tsaritsa,
+ 	"varesa":            keys.Varesa,
+ 	"varka":             keys.Varka,
+ 	"venti":             keys.Venti,
+diff --git a/pkg/simulation/imports.artifact.dm.go b/pkg/simulation/imports.artifact.dm.go
+index 6f88f09..7073927 100644
+--- a/pkg/simulation/imports.artifact.dm.go
++++ b/pkg/simulation/imports.artifact.dm.go
+@@ -19,6 +19,7 @@ import (
+ 	_ "github.com/genshinsim/gcsim/internal/artifacts/disenchantmentindeepshadow"
+ 	_ "github.com/genshinsim/gcsim/internal/artifacts/echoes"
+ 	_ "github.com/genshinsim/gcsim/internal/artifacts/emblem"
++	_ "github.com/genshinsim/gcsim/internal/artifacts/epochaladvent"
+ 	_ "github.com/genshinsim/gcsim/internal/artifacts/exile"
+ 	_ "github.com/genshinsim/gcsim/internal/artifacts/finaleofthedeepgalleries"
+ 	_ "github.com/genshinsim/gcsim/internal/artifacts/flowerofparadiselost"
+diff --git a/pkg/simulation/imports.character.dm.go b/pkg/simulation/imports.character.dm.go
+index bbe903f..5bb03c8 100644
+--- a/pkg/simulation/imports.character.dm.go
++++ b/pkg/simulation/imports.character.dm.go
+@@ -28,6 +28,7 @@ import (
+ 	_ "github.com/genshinsim/gcsim/internal/characters/columbina"
+ 	_ "github.com/genshinsim/gcsim/internal/characters/cyno"
+ 	_ "github.com/genshinsim/gcsim/internal/characters/dahlia"
++	_ "github.com/genshinsim/gcsim/internal/characters/danica"
+ 	_ "github.com/genshinsim/gcsim/internal/characters/dehya"
+ 	_ "github.com/genshinsim/gcsim/internal/characters/diluc"
+ 	_ "github.com/genshinsim/gcsim/internal/characters/diona"
+@@ -112,6 +113,7 @@ import (
+ 	_ "github.com/genshinsim/gcsim/internal/characters/traveler/hydro/lumine"
+ 	_ "github.com/genshinsim/gcsim/internal/characters/traveler/pyro/aether"
+ 	_ "github.com/genshinsim/gcsim/internal/characters/traveler/pyro/lumine"
++	_ "github.com/genshinsim/gcsim/internal/characters/tsaritsa"
+ 	_ "github.com/genshinsim/gcsim/internal/characters/varesa"
+ 	_ "github.com/genshinsim/gcsim/internal/characters/varka"
+ 	_ "github.com/genshinsim/gcsim/internal/characters/venti"

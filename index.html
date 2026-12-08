@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Teyvat DPS Lab</title>
+  <meta name="description" content="Genshin Impact team DPS calculator: community-tested rotations, your own builds, hit-by-hit damage breakdowns. Runs the gcsim simulator in your browser.">
+  <meta name="theme-color" content="#0b0e1a">
+  <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700&family=Inter:wght@400;500;600;700&display=swap">
+  <script>
+    // theme before first paint: saved choice, else the system's
+    (function () { try { var t = localStorage.getItem('dpslab.theme'); t = t ? JSON.parse(t) : null; if (!t) t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'; document.documentElement.dataset.theme = t; } catch (e) { document.documentElement.dataset.theme = 'dark'; } })();
+  </script>
+  <script type="importmap" id="stamp">{"imports":{"./js/account.js":"./js/account.js?v=f8f7808e","./js/advisor.js":"./js/advisor.js?v=597725fb","./js/app.js":"./js/app.js?v=3d3a9c56","./js/beta.js":"./js/beta.js?v=1d3cb3dc","./js/build.js":"./js/build.js?v=49a066b6","./js/db.js":"./js/db.js?v=faa1b5e0","./js/engine.js":"./js/engine.js?v=7b6bd186","./js/game-data.js":"./js/game-data.js?v=0b7be925","./js/guide.js":"./js/guide.js?v=6ef0aec4","./js/lab.js":"./js/lab.js?v=2bcbb8f7","./js/scan.js":"./js/scan.js?v=62a1758c","./js/team.js":"./js/team.js?v=e563d187","./js/ui.js":"./js/ui.js?v=14d7e07c"}}</script>
+  <link rel="stylesheet" href="css/app.css?v=e9562bcb">
+</head>
+<body>
+  <header class="top">
+    <div class="wrap">
+      <a class="brand" href="#/"><span class="mark">✦</span><span>Teyvat DPS Lab<br><small>Genshin team simulator</small></span></a>
+      <span class="spacer"></span>
+      <nav class="nav">
+      <a class="toplink" href="#/team">Build a team</a>
+      <a class="toplink" href="#/account">My account</a>
+      <a class="toplink" href="#/guide">Irminsul guide</a>
+      <a class="toplink" href="#/about">How it works</a>
+      </nav>
+      <button class="iconbtn" id="themeBtn" type="button" aria-label="Switch theme" title="Switch theme">◐</button>
+    </div>
+  </header>
+  <main id="app" class="wrap"><div class="loading"><span class="spinner"></span></div></main>
+  <footer class="wrap foot">
+    <p>Damage is simulated by <a href="https://github.com/genshinsim/gcsim" target="_blank" rel="noopener">gcsim</a> (AGPL-3.0), compiled to WebAssembly and run in your browser. Team configs come from the <a href="https://db.kqm.gg" target="_blank" rel="noopener">KQM gcsim database</a>; credit to each submitter.</p>
+    <p>This site is free software under the AGPL-3.0: <a href="https://github.com/hsrclips0-dev/teyvat-dps-lab" target="_blank" rel="noopener">source code</a> · <a href="#/about">licences</a>. Not affiliated with HoYoverse; game names and art belong to HoYoverse.</p>
+  </footer>
+  <script type="module" src="./js/app.js?v=3d3a9c56"></script>
+</body>
+</html>
