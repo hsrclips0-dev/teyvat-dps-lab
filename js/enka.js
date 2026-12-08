@@ -6,7 +6,7 @@ import { GAME } from './game-data.js';
 
 // a different relay can be set for local testing: localStorage['dpslab.enkaRelay'] = '"http://127.0.0.1:8787"'
 const relayOverride = () => { try { return JSON.parse(localStorage.getItem('dpslab.enkaRelay')); } catch (e) { return null; } };
-export const ENKA_RELAY = relayOverride() || 'https://teyvat-enka.hsrclips0-dev.workers.dev';
+export const ENKA_RELAY = relayOverride() || 'https://teyvat-enka.hsrclips0.workers.dev';
 
 const STAT = {
   FIGHT_PROP_HP: 'hp', FIGHT_PROP_HP_PERCENT: 'hp_', FIGHT_PROP_ATTACK: 'atk', FIGHT_PROP_ATTACK_PERCENT: 'atk_',
