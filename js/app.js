@@ -21,13 +21,14 @@ $('#themeBtn').onclick = () => {
 function route() {
   const h = location.hash.replace(/^#/, '') || '/';
   const parts = h.split('/').filter(Boolean);
-  if (parts[0] !== 'lab') leaveLab();
+  if (parts[0] !== 'lab' && parts[0] !== 's') leaveLab();
   if (parts[0] !== 'account') leaveAccount();
   window.scrollTo(0, 0);
   $$('.toplink').forEach((a) => a.classList.toggle('on', a.getAttribute('href') === '#/' + (parts[0] || '')));
   if (!parts.length) return home();
   if (parts[0] === 'c' && parts[1]) return charPage(decodeURIComponent(parts[1]));
   if (parts[0] === 'lab' && parts[1]) return renderLab(app, decodeURIComponent(parts[1]), parts[2] === 'mine');
+  if (parts[0] === 's' && parts[1]) return renderLab(app, 's:' + parts[1]);
   if (parts[0] === 'account') return renderAccount(app);
   if (parts[0] === 'guide') return renderGuide(app);
   if (parts[0] === 'team') return renderTeam(app);
@@ -51,8 +52,8 @@ function home() {
     <section class="hero hero2">
       <div class="hero-l">
         <h1>Your account. <em>Your</em> best teams.</h1>
-        <p>Load your Irminsul scan and this works out the strongest teams <b>you can actually build</b>. Each one is simulated with your real levels, weapons and artifacts. It explains why the team works and how to play it, then tells you what to build next.</p>
-        <ol class="flow"><li><b>Load scan</b><span>Irminsul export, 3-minute setup</span></li><li><b>Analyse account</b><span>about a minute, runs on your PC</span></li><li><b>Get your teams</b><span>ranked for Abyss, AoE, bosses, ease and more</span></li></ol>
+        <p>Enter your UID or load an Irminsul scan, and this works out the strongest teams <b>you can actually build</b>. Each one is simulated with your real levels, weapons and artifacts. It explains why the team works and how to play it, then tells you what to build next.</p>
+        <ol class="flow"><li><b>Import</b><span>your UID in seconds, or a full Irminsul scan</span></li><li><b>Analyse account</b><span>about a minute, runs on your PC</span></li><li><b>Get your teams</b><span>ranked for Abyss, AoE, bosses, ease and more</span></li></ol>
         <div class="optional-note"><b>Importing is optional.</b> Everything else on this site works without it: browse any character's best teams, build your own team of four, and simulate them. A scan just saves you typing. It copies every character you own, with their levels, weapons and artifacts, into the site in one go. Then the site can suggest the best teams for <em>your</em> account, which helps most if you're a newer player and not sure who to build.</div>
       </div>
       <div class="hero-r">${scan ? `<div class="panel welcome"><div class="lbl">${scan.demo ? 'Demo account loaded' : 'Welcome back'}</div><h2>${nOwned} characters loaded</h2>
@@ -94,8 +95,8 @@ const TUT = {
     label: 'Use my account',
     intro: 'Best if you play the game: it finds the strongest teams from the characters you actually own.',
     steps: [
-      ['Scan your account', 'Irminsul is a free tool that reads your characters, weapons and artifacts and saves them to one <code>.json</code> file. The <a href="#/guide">Irminsul guide</a> walks you through it in about 3 minutes.'],
-      ['Drop the file on this page', 'Drag the file onto the box at the top, or click it to choose the file. It is stored in your browser only and never uploaded.'],
+      ['Import your characters', 'Fastest: type your <b>UID</b> in the box at the top. It reads the up-to-12 characters in your in-game Character Showcase, with their weapons and artifacts. For your <b>whole</b> account, use Irminsul, a free tool that saves everything to one <code>.json</code> file (the <a href="#/guide">Irminsul guide</a> takes about 3 minutes), then drop that file on the box.'],
+      ['Your data stays with you', 'An Irminsul file is read in your browser and never uploaded. A UID import fetches your public showcase from Enka.network. Either way the result is stored in this browser only.'],
       ['Press Analyse my account', 'The site finds community teams you can put together, then plays each one hundreds of times: once with your real builds, once fully built, against three kinds of enemies. It takes about a minute and runs on your own PC.'],
       ['Read your teams', 'Teams are ranked by goal: best overall, cheap to build, Spiral Abyss pairs, bosses, groups of enemies, easiest to play. Each team explains who does what, the reaction it uses, its energy problems and the rotation to play.'],
       ['Build what matters next', 'A "What I\'d build next" card names the team that gains the most damage for your investment, with a checklist and the talent materials you need. Scan again after you level up to see the new numbers.'],

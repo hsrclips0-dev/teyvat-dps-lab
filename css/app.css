@@ -543,3 +543,21 @@ button.cc .art, button.cc .nm { width: 100%; }
 .beta-tag.static { position: static; transform: none; }
 .beta-note { border-color: color-mix(in srgb, var(--electro) 45%, var(--line)); color: var(--soft); margin-bottom: 12px; }
 button.tc { width: 100%; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+
+/* ---------- UID import ---------- */
+.uid-box { display: grid; gap: 10px; padding: 16px 18px; border-radius: 14px; border: 1px solid color-mix(in srgb, var(--gold) 45%, var(--line)); background: color-mix(in srgb, var(--gold) 8%, transparent); }
+.uid-txt b { display: block; font-size: 17px; margin-bottom: 2px; }
+.uid-txt span { color: var(--soft); font-size: 13px; }
+.uid-txt span b { display: inline; font-size: inherit; margin: 0; color: var(--text, inherit); }
+.uid-in { display: flex; gap: 8px; }
+.uid-in .input { flex: 1; min-width: 0; font-size: 16px; letter-spacing: .04em; }
+.uid-help summary { cursor: pointer; font-size: 13px; color: var(--soft); }
+.uid-help ol { margin: 8px 0 0; padding-left: 20px; font-size: 13px; color: var(--soft); display: grid; gap: 4px; }
+.or-line { display: flex; align-items: center; gap: 10px; color: var(--faint, var(--soft)); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
+.or-line::before, .or-line::after { content: ''; flex: 1; border-top: 1px solid var(--line); }
+.loader.compact .uid-box { padding: 12px 14px; }
+
+/* ---------- share links ---------- */
+.share-box { padding: 12px 14px; margin: 0 0 14px; }
+.share-box .input { flex: 1; min-width: 0; font-size: 13px; }
+.share-box .note { margin: 8px 0 0; }

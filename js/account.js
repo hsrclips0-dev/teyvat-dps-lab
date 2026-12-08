@@ -7,6 +7,7 @@ import { analyze, upgradeGains, teamDetails, rolesOf, reactionOf, complexityOf, 
 import { teamById } from './db.js';
 import { engine } from './engine.js';
 import { STAT_LABEL } from './build.js';
+import { fetchEnka, enkaToGood } from './enka.js';
 
 const short = shortName;
 const teamName = (keys) => keys.map(short).join(' · ');
@@ -17,6 +18,17 @@ export function leaveAccount() { if (A && A.running) engine.cancel(); A = null; 
 // ---------- scan loader (used on the home page and here) ----------
 export function scanLoaderHtml(compact) {
   return `<div class="panel loader ${compact ? 'compact' : ''}" id="loader">
+    <form class="uid-box" id="uidForm" autocomplete="on">
+      <div class="uid-txt"><b>Quick import with your UID</b><span>Nothing to install. Reads the characters in your in-game <b>Character Showcase</b> (up to 12), with their weapons and artifacts.</span></div>
+      <div class="uid-in"><input class="input" id="uidIn" name="uid" inputmode="numeric" maxlength="10" placeholder="Your UID, e.g. 618285856" aria-label="Your Genshin UID" value="${esc(store.get('uid', ''))}">
+        <button class="btn primary small" id="uidGo" type="submit">Import</button></div>
+      <details class="uid-help"><summary>Where's my UID, and how do I pick which characters show?</summary>
+        <ol><li>Your UID is the number at the bottom right of the game screen, or under your name in the Paimon menu.</li>
+        <li>To choose the characters: Paimon menu → click your profile picture → <b>Character Showcase</b>, add up to 12.</li>
+        <li>Turn on <b>Show Character Details</b> in the same place, or their builds stay hidden.</li>
+        <li>Changes take a few minutes to show up. Want your <b>whole</b> account instead? Use an Irminsul scan below.</li></ol></details>
+    </form>
+    <div class="or-line"><span>or load a full-account scan</span></div>
     <div class="loader-drop" id="drop" tabindex="0" role="button" aria-label="Choose your scan file">
       <div class="loader-ic">⇪</div>
       <div><b>Load your Irminsul scan</b><span>Drop the <code>.json</code> file here or <u>choose it</u>. It never leaves your browser.</span></div>
@@ -46,6 +58,20 @@ export function bindScanLoader(onLoaded) {
   const demo = $('#demoBtn');
   if (demo) demo.onclick = async () => { demo.disabled = true; demo.textContent = 'Loading…'; try { onLoaded(await loadDemo()); } catch (e) { fail(e.message); demo.disabled = false; demo.textContent = 'Try a demo account'; } };
   $('#scanPasteGo').onclick = () => { const t = $('#scanPaste').value.trim(); if (t) take(t); else fail('Paste the copied export first.'); };
+  const uf = $('#uidForm');
+  if (uf) uf.onsubmit = async (ev) => {
+    ev.preventDefault();
+    const btn = $('#uidGo'); const uid = $('#uidIn').value.replace(/\s+/g, '');
+    btn.disabled = true; btn.textContent = 'Importing…'; err.hidden = true;
+    try {
+      const r = await enkaToGood(await fetchEnka(uid));
+      const scan = parseScan(JSON.stringify(r.good));
+      scan.source = `UID ${uid}${r.nickname ? ` (${r.nickname})` : ''}`;
+      scan.enka = { uid, nickname: r.nickname, shown: r.shown, skipped: r.skipped };
+      saveScan(scan); store.set('uid', uid);
+      onLoaded(scan);
+    } catch (e) { fail(e.message); btn.disabled = false; btn.textContent = 'Import'; }
+  };
 }
 
 // ---------- page ----------
@@ -55,7 +81,7 @@ export function renderAccount(app) {
   if (!scan) {
     app.innerHTML = `<a class="back" href="#/">← Home</a>
       <div class="acc-empty">${stepper(0)}<h1>Your account assistant</h1>
-      <p class="muted">Load your scan and it will work out the best teams you can actually build, how to play them, and what to build next.</p>
+      <p class="muted">Import your characters and it will work out the best teams you can actually build, how to play them, and what to build next.</p>
       ${scanLoaderHtml()}</div>`;
     bindScanLoader(() => renderAccount(app));
     return;
@@ -68,7 +94,7 @@ export function renderAccount(app) {
 }
 
 function stepper(n) {
-  const s = ['Load your scan', 'Analyse your account', 'Get your teams'];
+  const s = ['Import your characters', 'Analyse your account', 'Get your teams'];
   return `<ol class="stepper">${s.map((t, i) => `<li class="${i < n ? 'done' : i === n ? 'now' : ''}"><span>${i < n ? '✓' : i + 1}</span>${t}</li>`).join('')}</ol>`;
 }
 
@@ -85,6 +111,7 @@ function draw() {
       <div class="row"><button class="btn small ghost" id="replace">Load a new scan</button><button class="btn small ghost" id="forget" title="Delete the scan and analysis from this browser">${scan.demo ? 'Leave demo' : 'Remove scan'}</button></div>
     </div>
     ${scan.demo ? `<div class="demo-note"><b>You're looking at a demo.</b> This account is made up, so you can see what the assistant does. <a href="#/guide">Scan your own account with Irminsul</a> (about 3 minutes), then use <b>Load a new scan</b> above.</div>` : ''}
+    ${scan.enka ? `<div class="demo-note"><b>Imported from your Character Showcase</b> (${scan.enka.shown} character${scan.enka.shown === 1 ? '' : 's'}). Teams can only use these characters. Change who's in your showcase in game and import again, or <a href="#/guide">scan your whole account with Irminsul</a> for every character.</div>` : ''}
     <div id="replaceBox" hidden>${scanLoaderHtml(true)}</div>
     <div id="main"></div>
     <details class="panel pad roster-box" ${A.analysis ? '' : 'open'}><summary><b>Your roster</b> <span class="faint">${tiers.built} built · ${tiers.partial} partly built · ${tiers.unbuilt} unbuilt</span></summary>
@@ -223,7 +250,16 @@ function buildNext(teams) {
 // ---------- results ----------
 function resultsHtml() {
   const { teams } = enrich();
-  if (!teams.length) return `<div class="panel pad"><p>No community team could be simulated with your characters yet. This happens when most of your characters are new and not yet in the simulator, or the KQM database has no team made only of characters you own.</p><button class="btn" id="again">Analyse again</button></div>`;
+  if (!teams.length) {
+    const own = Object.values(A.roster).filter((e) => !e.travelerCopy).length;
+    return `<div class="panel pad"><h2 style="margin-top:0">No ready-made team yet</h2>
+      <p>${A.scan.enka
+        ? `The community database has no team made only of your ${own} showcased character${own === 1 ? '' : 's'}. Add more characters to your in-game Character Showcase (up to 12) and import again, or <a href="#/guide">scan your whole account with Irminsul</a>.`
+        : 'No community team could be simulated with your characters yet. This happens when most of your characters are new and not yet in the simulator, or the KQM database has no team made only of characters you own.'}</p>
+      ${own >= 2 ? `<p class="muted">You can still put your own characters together in the team builder and simulate them with your builds.</p>` : ''}
+      <div class="row">${own >= 2 ? '<button class="btn primary" id="buildMine">Build a team from my characters</button>' : ''}<button class="btn" id="again">Analyse again</button></div></div>
+      ${nearHtml(true)}`;
+  }
   const next = buildNext(teams);
   const g = GOALS.find((x) => x[0] === A.goal) || GOALS[0];
   let body;
@@ -503,15 +539,19 @@ function worthHtml(teams) {
     <div class="worth-l">${list.map((x) => { const e = A.roster[x.k]; return `<div class="wc" data-el="${elementOf(x.k)}">${icon('char', x.k)}<div><b>${esc(nameOf('char', x.k))}</b> <span class="faint">in ${x.n} of your top 10 teams</span><div class="note">${esc(needsOf(e).join(', ') || 'artifact quality')}</div></div></div>`; }).join('')}</div></div>`;
 }
 
-function nearHtml() {
+function nearHtml(open) {
   const near = (A.analysis.near || []).slice(0, 6);
   if (!near.length) return '';
-  return `<details class="panel pad near"><summary><b>One character away</b> <span class="faint">strong community teams you could run with one more character</span></summary>
+  return `<details class="panel pad near" ${open ? 'open' : ''}><summary><b>One character away</b> <span class="faint">strong community teams you could run with one more character</span></summary>
     <div class="near-l">${near.map((n) => `<a class="near-c" href="#/lab/${encodeURIComponent(n.id)}">${n.chars.map((k) => `<span class="mini-char ${k === n.missing ? 'missing' : ''}" data-el="${elementOf(k)}" title="${esc(nameOf('char', k))}">${icon('char', k)}</span>`).join('')}<span>needs <b>${esc(nameOf('char', n.missing))}</b><br><span class="faint">community ${fmt(n.dps)} DPS</span></span></a>`).join('')}</div></details>`;
 }
 
 function bindResults() {
   $$('[data-g]').forEach((b) => { b.onclick = () => { A.goal = b.dataset.g; store.set('goal', A.goal); drawMain(); }; });
+  const bm = $('#buildMine'); if (bm) bm.onclick = () => {
+    const keys = Object.values(A.roster).filter((e) => !e.travelerCopy).sort((a, b) => b.score - a.score).slice(0, 4).map((e) => e.key);
+    store.set('teamPicks', keys); store.set('teamMain', keys[0]); location.hash = '#/team';
+  };
   const again = $('#again'); if (again) again.onclick = (e) => { e.preventDefault(); A.analysis = null; A.rich = null; A.details = {}; A.gains = {}; start(); };
   $$('[data-open]').forEach((b) => { b.onclick = () => {
     const { teams } = enrich(); const t = teams.find((x) => x.key === b.dataset.open); if (!t) return;

@@ -5,6 +5,7 @@ import { $, $$, esc, icon, nameOf, elementOf, info, fmt, full, pct, ago, store, 
 import { teamById, teamsWhere, DB_SITE } from './db.js';
 import { engine } from './engine.js';
 import { loadScan, buildRoster, applyMine } from './scan.js';
+import { encodeShare, decodeShare, siteBase } from './share.js';
 import { parseTeam, buildConfig, SUB_UNIT, SUB_ORDER, MAIN_OPTIONS, MAIN_VALUE, STAT_LABEL, STAT_SHORT, totalRolls } from './build.js';
 
 const LEVELS = [[100, 100], [95, 100], [90, 90], [80, 90], [80, 80], [70, 80], [70, 70], [60, 70], [60, 60], [50, 60], [50, 50], [40, 50], [40, 40], [20, 40], [20, 20], [1, 20]];
@@ -18,6 +19,12 @@ function customEntry() {
   return { id: 'custom', custom: true, config: c.config, chars: c.chars, sources: c.sources || [], hand: !!c.hand, dps: 0, targets: 1, submitter: 'you', created: c.created, description: '' };
 }
 
+/* A team someone shared with a link (#/s/<code>). */
+async function sharedEntry(code) {
+  const t = await decodeShare(code);
+  return { id: 'shared', shared: true, config: t.config, chars: t.chars, from: t.from, sharedDps: t.dps, sources: [], dps: 0, targets: 1, submitter: 'a shared link', description: '' };
+}
+
 export function leaveLab() { if (L) { engine.cancel(); L = null; } }
 
 export async function renderLab(app, id, mine) {
@@ -27,10 +34,12 @@ export async function renderLab(app, id, mine) {
   app.innerHTML = `<a class="back" href="javascript:history.back()">← Back</a><div class="loading" id="labload"><span class="spinner"></span><div id="labstat" class="status" style="margin-top:10px">Loading team…</div></div>`;
   const stat = (s) => { const el = $('#labstat'); if (el && s) el.textContent = s; };
   let entry;
+  let shareErr = '';
   if (id === 'custom') entry = customEntry();
+  else if (id.startsWith('s:')) { try { entry = await sharedEntry(id.slice(2)); } catch (e) { shareErr = e.message; } }
   else { try { entry = await teamById(id); } catch (e) { entry = null; } }
   if (me !== L) return;
-  if (!entry) { $('#labload').innerHTML = `<p class="err">This team couldn't be loaded from the KQM database.</p>`; return; }
+  if (!entry) { $('#labload').innerHTML = `<p class="err">${esc(shareErr || "This team couldn't be loaded from the KQM database.")}</p>`; return; }
   try { await engine.start(stat); } catch (e) { $('#labload').innerHTML = `<p class="err">The simulator failed to start: ${esc(e.message)}</p>`; return; }
   stat('Reading the team…');
   let validated;
@@ -73,13 +82,15 @@ const currentConfig = () => (L.raw != null ? L.raw : buildConfig(L.team));
 function draw(app) {
   const e = L.entry;
   app.innerHTML = `
-    ${e.custom ? '<a class="back" href="#/team">← Team builder</a>' : `<a class="back" href="#/c/${encodeURIComponent(e.chars[0])}">← ${esc(nameOf('char', e.chars[0]))} teams</a>`}
+    ${e.shared ? '<a class="back" href="#/">← Home</a>' : e.custom ? '<a class="back" href="#/team">← Team builder</a>' : `<a class="back" href="#/c/${encodeURIComponent(e.chars[0])}">← ${esc(nameOf('char', e.chars[0]))} teams</a>`}
     <div class="lab-head">
       <div><div class="lbl">Team lab</div><h1>${L.team.chars.map((c) => esc(nameOf('char', c.key))).join(' · ')}</h1>
-        ${e.custom ? `<div class="credit">Your team · builds from ${e.sources.map((s) => `${esc(shortName(s.k))}: ${esc(s.from)}`).join(' · ')} · <b>${e.hand ? "suggested" : "auto"} rotation</b>, edit it in the Config tab${e.chars.some((k) => (GAME.chars[k] || {}).beta) ? " · <b>beta</b> characters: leak numbers, may change" : ""}</div>`
+        ${e.shared ? `<div class="credit">Shared team${e.from ? ` · based on ${esc(e.from)}` : ''}${e.sharedDps ? ` · the sharer got <b>${fmt(e.sharedDps)}</b> DPS` : ''} · press Simulate to check it yourself</div>`
+          : e.custom ? `<div class="credit">Your team · builds from ${e.sources.map((s) => `${esc(shortName(s.k))}: ${esc(s.from)}`).join(' · ')} · <b>${e.hand ? "suggested" : "auto"} rotation</b>, edit it in the Config tab${e.chars.some((k) => (GAME.chars[k] || {}).beta) ? " · <b>beta</b> characters: leak numbers, may change" : ""}</div>`
           : `<div class="credit">Community config by <b>${esc(e.submitter)}</b> · ${ago(e.created)} · from the <a href="${DB_SITE}" target="_blank" rel="noopener">KQM gcsim database</a> · submitted DPS <b>${fmt(e.dps)}</b></div>`}</div>
       <div class="row">
         ${L.roster ? `<button class="btn small" id="useAll" title="Swap every character you own to your scanned build">Use my builds (${L.team.chars.filter((c) => L.roster[c.key]).length}/${L.team.chars.length})</button>` : `<a class="btn small ghost" href="#/account" title="Load your Irminsul scan to use your own characters">⇪ Load my scan</a>`}
+        <button class="btn small" id="shareBtn" title="Copy a link to this exact team, builds and rotation included">🔗 Share</button>
         <button class="btn small ghost" id="resetAll" title="Undo every change">Reset team</button>
       </div>
     </div>
@@ -90,8 +101,37 @@ function draw(app) {
       <div class="res" id="results"></div>
     </div>`;
   const ua = $('#useAll'); if (ua) ua.onclick = () => { useMyBuilds(false); drawEditor(); };
+  $('#shareBtn').onclick = share;
   $('#resetAll').onclick = () => { restore(L.team, L.pristine); L.raw = null; drawEditor(); };
   drawEditor(); drawResults();
+}
+
+// ---------- share ----------
+/* An unchanged community team gets its short #/lab/<id> link; anything else carries the config in the link. */
+async function share() {
+  const e = L.entry; const cfg = currentConfig();
+  const pristine = JSON.parse(L.pristine);
+  const changed = L.raw != null || L.team.chars.some((c, i) => charDirty(i) || c.mine) || JSON.stringify(L.team.enemy) !== JSON.stringify(pristine.enemy);
+  let url;
+  try {
+    if (!e.custom && !e.shared && !changed) url = `${siteBase()}#/lab/${encodeURIComponent(e.id)}`;
+    else {
+      const sel = L.team.chars[L.sel] ? L.team.chars[L.sel].key : null;
+      const keys = L.team.chars.map((c) => c.key); const chars = sel ? [sel, ...keys.filter((k) => k !== sel)] : keys;
+      const from = e.shared ? e.from : e.custom ? 'the team builder' : `${e.submitter}'s KQM config`;
+      const dps = L.result && L.cfgRun === cfg && !L.partial ? L.result.statistics.dps.mean : 0;
+      url = `${siteBase()}#/s/${await encodeShare({ config: cfg, chars, from, dps })}`;
+    }
+  } catch (err) { toast("Couldn't make a link in this browser."); return; }
+  const mine = L.team.chars.some((c) => c.mine);
+  let box = $('#shareBox');
+  if (!box) { box = document.createElement('div'); box.id = 'shareBox'; box.className = 'share-box panel'; $('.lab-head').after(box); }
+  box.innerHTML = `<div class="row" style="gap:8px;flex-wrap:nowrap"><input class="input" id="shareUrl" readonly value="${esc(url)}"><button class="btn small primary" id="shareCopy">Copy</button><button class="btn small ghost" id="shareClose" aria-label="Close">✕</button></div>
+    <p class="note">${url.includes('#/s/') ? `The link holds this exact team: builds, rotation and enemy settings${mine ? ', including <b>your own builds</b>' : ''}. Nothing is uploaded; whoever opens it simulates it in their browser.` : 'This is the unchanged community team, so the link is short.'}${L.result && url.includes('#/s/') && !(L.cfgRun === cfg) ? ' Simulate before sharing to include your DPS in the link.' : ''}</p>`;
+  const inp = $('#shareUrl'); inp.onclick = () => inp.select();
+  const copy = () => navigator.clipboard.writeText(url).then(() => toast('Link copied. Paste it anywhere, like Discord.'), () => { inp.select(); toast('Press Ctrl+C to copy the link.'); });
+  $('#shareCopy').onclick = copy; $('#shareClose').onclick = () => box.remove();
+  copy();
 }
 
 // ---------- editor ----------
@@ -312,7 +352,7 @@ function drawResults() {
     return;
   }
   const r = L.result; const S = r.statistics; const chars = L.team.chars;
-  const total = S.dps.mean; const base = L.entry.dps;
+  const total = S.dps.mean; const base = L.entry.shared ? L.entry.sharedDps : L.entry.dps;
   const delta = base ? total / base - 1 : 0;
   const cd = S.character_dps || [];
   const maxC = Math.max(...cd.map((x) => x.mean), 1);
@@ -321,7 +361,10 @@ function drawResults() {
     <div class="panel headline">
       <div><div class="lbl">Team DPS ${L.partial ? '<span class="pill">updating…</span>' : ''}</div><div class="big">${full(total)}</div>
         <div class="muted">± ${fmt(S.dps.sd)} · range ${fmt(S.dps.min)}–${fmt(S.dps.max)}</div></div>
-      ${L.entry.custom ? `<div><div class="lbl">Rotation type</div><div class="big" style="font-size:22px">${L.entry.hand ? 'Suggested' : 'Auto'}</div><div class="muted">${L.entry.hand ? 'Hand-written for this team.' : 'Simple, not optimised.'} See "How to play it" in the Rotation tab.</div></div>` : `<div title="The submitter's own result. gcsim gets regular kit and frame-data updates, so an older submission can differ by a few percent even with an identical config."><div class="lbl">vs submitted sim ⓘ</div><div class="big" style="font-size:28px">${fmt(base)}</div>
+      ${L.entry.shared && !base ? `<div><div class="lbl">Shared team</div><div class="big" style="font-size:22px">From a link</div><div class="muted">The sharer didn't simulate it before sharing.</div></div>`
+        : L.entry.shared ? `<div title="What the person who shared this link got. Small differences are normal simulation noise."><div class="lbl">vs the sharer's result ⓘ</div><div class="big" style="font-size:28px">${fmt(base)}</div>
+        <div class="delta ${delta >= 0 ? 'up' : 'down'}">${delta >= 0 ? '▲' : '▼'} ${pct(Math.abs(delta))} ${Math.abs(delta) < 0.02 ? '(same within noise)' : ''}</div></div>`
+        : L.entry.custom ? `<div><div class="lbl">Rotation type</div><div class="big" style="font-size:22px">${L.entry.hand ? 'Suggested' : 'Auto'}</div><div class="muted">${L.entry.hand ? 'Hand-written for this team.' : 'Simple, not optimised.'} See "How to play it" in the Rotation tab.</div></div>` : `<div title="The submitter's own result. gcsim gets regular kit and frame-data updates, so an older submission can differ by a few percent even with an identical config."><div class="lbl">vs submitted sim ⓘ</div><div class="big" style="font-size:28px">${fmt(base)}</div>
         <div class="delta ${delta >= 0 ? 'up' : 'down'}">${delta >= 0 ? '▲' : '▼'} ${pct(Math.abs(delta))} ${Math.abs(delta) < 0.01 ? '(same within noise)' : ''}</div></div>`}
       <div><div class="lbl">Rotation</div><div class="big" style="font-size:28px">${(S.duration.mean).toFixed(1)}s</div>
         <div class="muted">${full(S.total_damage.mean)} total damage · ${S.iterations} runs</div></div>
