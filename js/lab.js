@@ -30,7 +30,7 @@ export function leaveLab() { if (L) { engine.cancel(); L = null; } }
 export async function renderLab(app, id, mine) {
   const scan = loadScan();
   L = { id, sel: 0, iters: store.get('iters', 300), tab: 'hits', hitChar: -1, raw: null, running: false, result: null, sample: null, pinned: null, roster: scan ? buildRoster(scan) : null };
-  const me = L;
+  const me = L; L.app = app;
   app.innerHTML = `<a class="back" href="javascript:history.back()">← Back</a><div class="loading" id="labload"><span class="spinner"></span><div id="labstat" class="status" style="margin-top:10px">Loading team…</div></div>`;
   const stat = (s) => { const el = $('#labstat'); if (el && s) el.textContent = s; };
   let entry;
@@ -53,7 +53,8 @@ export async function renderLab(app, id, mine) {
   L.pristine = JSON.stringify(snapshotModel(L.team));
   const main = L.team.chars.findIndex((c) => c.key === (entry.chars[0]));
   L.sel = main >= 0 ? main : 0;
-  if (mine && L.roster) useMyBuilds(true);
+  // with an import loaded, start from the player's own builds (a shared link keeps the sharer's builds)
+  if (L.roster && (mine || !entry.shared)) useMyBuilds(true);
   document.title = `${L.team.chars.map((c) => nameOf('char', c.key)).join(' · ')} · Teyvat DPS Lab`;
   draw(app);
 }
@@ -100,9 +101,9 @@ function draw(app) {
       <div class="panel" id="editor"></div>
       <div class="res" id="results"></div>
     </div>`;
-  const ua = $('#useAll'); if (ua) ua.onclick = () => { useMyBuilds(false); drawEditor(); };
+  const ua = $('#useAll'); if (ua) ua.onclick = () => { useMyBuilds(false); draw(L.app); };
   $('#shareBtn').onclick = share;
-  $('#resetAll').onclick = () => { restore(L.team, L.pristine); L.raw = null; drawEditor(); };
+  $('#resetAll').onclick = () => { restore(L.team, L.pristine); L.raw = null; L.mineNote = ''; draw(L.app); };
   drawEditor(); drawResults();
 }
 
@@ -295,7 +296,7 @@ async function run() {
   if (L.running) return;
   const me = L;
   const cfg = currentConfig();
-  L.running = true; drawEditor();
+  L.running = true; L.error = null; drawEditor();
   const stat = (s) => { const el = $('#runstat'); if (el) el.textContent = s; };
   const prog = (x) => { const el = $('#prog'); if (el) el.style.width = (x * 100).toFixed(1) + '%'; };
   try {
@@ -322,7 +323,9 @@ async function run() {
   if (me !== L) return;
   L.running = false;
   drawEditor(); drawResults();
-  const el = $('#runstat'); if (el && L.result) el.textContent = `${L.result.statistics.iterations} runs in ${(L.ms / 1000).toFixed(1)}s`;
+  const el = $('#runstat');
+  if (el && L.error) el.innerHTML = `<span class="err">Simulation failed: ${esc(L.error)}.</span> ${L.entry.custom ? 'The automatic rotation may not suit this team: edit it in the Config tab.' : 'Try editing the rotation in the Config tab.'}`;
+  else if (el && L.result) el.textContent = `${L.result.statistics.iterations} runs in ${(L.ms / 1000).toFixed(1)}s`;
 }
 
 /* Turn the sample's event log into hits, actions and per-character field time. */
@@ -345,6 +348,12 @@ function digestSample(s) {
 // ---------- results ----------
 function drawResults() {
   const box = $('#results'); if (!box) return;
+  if (!L.result && L.error) {
+    box.innerHTML = `<div class="panel pad warn"><b>The simulation stopped with an error:</b> ${esc(L.error)}.<br>${L.entry.custom ? 'The automatic rotation may not suit this team. ' : ''}Press <b>Edit raw</b> below to change the rotation, then Simulate again.</div>
+      <div class="panel">${configHtml()}</div>`;
+    bindResultTab();
+    return;
+  }
   if (!L.result) {
     box.innerHTML = `<div class="panel empty-res"><div class="big">Ready to simulate</div>
       <p>Change any build on the left, then press <b>Simulate</b>. ${L.entry.custom ? 'This team uses an automatic rotation: supports cast their skill and burst whenever ready, the main DPS fills the rest. A hand-made rotation usually scores higher.' : `The submitted result for this team is <b>${fmt(L.entry.dps)} DPS</b>.`}</p>

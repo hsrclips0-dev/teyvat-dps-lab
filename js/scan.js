@@ -103,7 +103,8 @@ function makeEntry(key, gc, w, arts) {
   const weapon = w ? { key: norm(w.key), name: (GAME.weapons[norm(w.key)] || {}).name || w.key, refine: w.refinement || 1, level: w.level || 1, maxLevel: Math.max(w.level || 1, ascMax(w.ascension)), rarity: (GAME.weapons[norm(w.key)] || {}).rarity || 3, known: !!GAME.weapons[norm(w.key)] } : null;
   const bySlot = {}; arts.forEach((a) => { bySlot[a.slotKey] = a; });
   const sets = {}; arts.forEach((a) => { const k = norm(a.setKey); sets[k] = (sets[k] || 0) + 1; });
-  const setBonus = {}; Object.keys(sets).forEach((k) => { if (sets[k] >= 2) setBonus[k] = sets[k] >= 4 ? 4 : 2; });
+  // only sets the simulator knows: an unknown set still adds its pieces' stats, just no set bonus
+  const setBonus = {}; Object.keys(sets).forEach((k) => { if (sets[k] >= 2 && GAME.sets[k]) setBonus[k] = sets[k] >= 4 ? 4 : 2; });
   const mains = {}; SLOTS.forEach((s) => { const a = bySlot[s]; if (a && GOOD_STAT[a.mainStatKey]) mains[s] = [GOOD_STAT[a.mainStatKey], mainValue(GOOD_STAT[a.mainStatKey], a.rarity, a.level)]; });
   const subs = {}; SUB_ORDER.forEach((k) => { subs[k] = 0; });
   arts.forEach((a) => (a.substats || []).forEach((s) => {

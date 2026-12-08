@@ -118,7 +118,9 @@ function playStyle(lines, alias) {
 function autoRotation(keys, main, style) {
   const sups = keys.filter((k) => k !== main);
   const mainSkill = /^(tsaritsa|anastasya)$/.test(main) ? 'skill[hold=1]' : (style && style.skill) || 'skill';
-  const filler = (style && style.filler) || 'attack:4';
+  let filler = (style && style.filler) || 'attack:4';
+  // several characters (Hu Tao, for one) may only charge straight after a normal attack
+  if (/^charge\b/.test(filler)) filler = 'attack, ' + filler;
   return [
     `active ${main};`,
     '',

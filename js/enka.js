@@ -20,7 +20,7 @@ const SLOT = { EQUIP_BRACER: 'flower', EQUIP_NECKLACE: 'plume', EQUIP_SHOES: 'sa
 
 let MAP = null;
 async function idMap() {
-  if (!MAP) { const r = await fetch('data/enka-map.json'); if (!r.ok) throw new Error("Couldn't load the character list. Check your connection and try again."); MAP = await r.json(); }
+  if (!MAP) { const r = await fetch('data/enka-map.json', { cache: 'no-cache' }); if (!r.ok) throw new Error("Couldn't load the character list. Check your connection and try again."); MAP = await r.json(); }
   return MAP;
 }
 
@@ -52,11 +52,11 @@ export async function enkaToGood(data) {
       : `${info.nickname || 'This player'} has no characters in their Character Showcase. In game: Paimon menu → your profile → Character Showcase, add up to 12 characters and turn on Show Character Details. Then wait a few minutes and try again.`);
   }
   const good = { format: 'GOOD', version: 2, source: 'Enka.network', characters: [], weapons: [], artifacts: [] };
-  const skipped = [];
+  const skipped = []; const gaps = [];
   list.forEach((a) => {
     const m = map.c[a.skillDepotId && map.c[`${a.avatarId}-${a.skillDepotId}`] ? `${a.avatarId}-${a.skillDepotId}` : a.avatarId];
     const key = m && m[0]; const ci = key && GAME.chars[key];
-    if (!ci) { skipped.push(a.avatarId); return; }
+    if (!ci) { skipped.push((map.x || {})[a.avatarId] || `character #${a.avatarId}`); return; }
     // Traveler: GOOD has one key per element; the trailing F marks Lumine
     const goodKey = /^lumine/.test(key) ? ci.good + 'F' : ci.good;
     const prop = (id) => +((a.propMap || {})[id] || {}).val || 0;
@@ -68,19 +68,21 @@ export async function enkaToGood(data) {
       const f = e.flat || {};
       if (e.weapon) {
         const wk = map.w[e.itemId];
-        if (!wk) return;
+        if (!wk) { gaps.push(`${ci.name}'s weapon`); return; }
         const aff = Object.values(e.weapon.affixMap || {})[0];
         good.weapons.push({ key: wk, level: e.weapon.level || 1, ascension: e.weapon.promoteLevel || 0, refinement: (aff || 0) + 1, location: goodKey, lock: false });
       } else if (e.reliquary) {
-        const sk = map.s[f.setId] || map.s[(/_(\d{5})_/.exec(f.icon || '') || [])[1]];
+        // a set the simulator doesn't know yet still counts for its stats, just not its set bonus
+        let sk = map.s[f.setId] || map.s[(/_(\d{5})_/.exec(f.icon || '') || [])[1]];
+        if (!sk) { sk = `UnknownSet${f.setId || ''}`; gaps.push(`a set on ${ci.name}`); }
         const main = STAT[(f.reliquaryMainstat || {}).mainPropId];
-        if (!sk || !main || !SLOT[f.equipType]) return;
+        if (!main || !SLOT[f.equipType]) return;
         good.artifacts.push({ setKey: sk, slotKey: SLOT[f.equipType], level: Math.max(0, (e.reliquary.level || 1) - 1), rarity: f.rankLevel || 5,
           mainStatKey: main, location: goodKey, lock: false,
           substats: (f.reliquarySubstats || []).filter((s) => STAT[s.appendPropId]).map((s) => ({ key: STAT[s.appendPropId], value: s.statValue })) });
       }
     });
   });
-  if (!good.characters.length) throw new Error('None of the showcased characters are in the simulator yet.');
-  return { good, nickname: info.nickname || '', uid: data.uid, shown: list.length, skipped: skipped.length, ttl: data.ttl || 0 };
+  if (!good.characters.length) throw new Error(`None of the showcased characters are in the simulator yet (${skipped.join(', ')}).`);
+  return { good, nickname: info.nickname || '', uid: data.uid, shown: list.length, skipped, gaps: [...new Set(gaps)], ttl: data.ttl || 0 };
 }

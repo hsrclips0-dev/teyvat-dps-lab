@@ -67,7 +67,7 @@ export function bindScanLoader(onLoaded) {
       const r = await enkaToGood(await fetchEnka(uid));
       const scan = parseScan(JSON.stringify(r.good));
       scan.source = `UID ${uid}${r.nickname ? ` (${r.nickname})` : ''}`;
-      scan.enka = { uid, nickname: r.nickname, shown: r.shown, skipped: r.skipped };
+      scan.enka = { uid, nickname: r.nickname, shown: r.shown, skipped: r.skipped, gaps: r.gaps };
       saveScan(scan); store.set('uid', uid);
       onLoaded(scan);
     } catch (e) { fail(e.message); btn.disabled = false; btn.textContent = 'Import'; }
@@ -111,7 +111,7 @@ function draw() {
       <div class="row"><button class="btn small ghost" id="replace">Load a new scan</button><button class="btn small ghost" id="forget" title="Delete the scan and analysis from this browser">${scan.demo ? 'Leave demo' : 'Remove scan'}</button></div>
     </div>
     ${scan.demo ? `<div class="demo-note"><b>You're looking at a demo.</b> This account is made up, so you can see what the assistant does. <a href="#/guide">Scan your own account with Irminsul</a> (about 3 minutes), then use <b>Load a new scan</b> above.</div>` : ''}
-    ${scan.enka ? `<div class="demo-note"><b>Imported from your Character Showcase</b> (${scan.enka.shown} character${scan.enka.shown === 1 ? '' : 's'}). Teams can only use these characters. Change who's in your showcase in game and import again, or <a href="#/guide">scan your whole account with Irminsul</a> for every character.</div>` : ''}
+    ${scan.enka ? `<div class="demo-note"><b>Imported from your Character Showcase</b> (${scan.enka.shown} character${scan.enka.shown === 1 ? '' : 's'}). Teams can only use these characters. Change who's in your showcase in game and import again, or <a href="#/guide">scan your whole account with Irminsul</a> for every character.${enkaGaps(scan.enka)}</div>` : ''}
     <div id="replaceBox" hidden>${scanLoaderHtml(true)}</div>
     <div id="main"></div>
     <details class="panel pad roster-box" ${A.analysis ? '' : 'open'}><summary><b>Your roster</b> <span class="faint">${tiers.built} built · ${tiers.partial} partly built · ${tiers.unbuilt} unbuilt</span></summary>
@@ -120,6 +120,15 @@ function draw() {
   $('#replace').onclick = () => { const b = $('#replaceBox'); b.hidden = !b.hidden; if (!b.hidden) bindScanLoader(() => renderAccount(app)); };
   $('#forget').onclick = () => { if (scan.demo || confirm('Remove your scan and analysis from this browser?')) { clearScan(); location.hash = '#/'; } };
   drawMain();
+}
+
+function enkaGaps(en) {
+  const sk = Array.isArray(en.skipped) ? en.skipped : [];
+  const gaps = en.gaps || [];
+  let out = '';
+  if (sk.length) out += `<br><b>Not in the simulator yet:</b> ${esc(sk.join(', '))}. ${sk.length === 1 ? 'This character was' : 'These characters were'} skipped. They'll be added once gcsim supports them.`;
+  if (gaps.length) out += `<br><b>Partly imported:</b> ${esc(gaps.join(', '))} ${gaps.length === 1 ? "isn't" : "aren't"} in the simulator yet, so ${gaps.length === 1 ? 'it was' : 'they were'} left out (artifact stats still count).`;
+  return out;
 }
 
 function rosterTile(e) {
